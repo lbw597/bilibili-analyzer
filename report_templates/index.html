@@ -149,18 +149,22 @@ function renderTrends() {
     ["评论半衰期中位数", "median_half_life", hours, "一半评论在发布后多少小时内发出，越短说明热度来去越快"],
     ["凌晨评论占比", "late_night", v => pct(v), "0～6 点发出的评论比例"],
   ];
-  if (done.every(i => i.summary.llm_positive_rate != null)) {
-    charts.splice(5, 0, ["正面占比（大模型）", "llm_positive_rate", v => pct(v), "大模型逐条判断为正面的一级评论比例"],
-      ["负面占比（大模型）", "llm_negative_rate", v => pct(v), "大模型逐条判断为负面的一级评论比例"]);
+  // 大模型指标只画做过大模型标注的期（新一期可能还没标）
+  const withLLM = done.filter(i => i.summary.llm_positive_rate != null);
+  if (withLLM.length >= 2) {
+    const note = withLLM.length < done.length ? `（只含做过大模型分析的 ${withLLM.length} 期）` : "";
+    charts.splice(5, 0, ["正面占比（大模型）", "llm_positive_rate", v => pct(v), "大模型逐条判断为正面的一级评论比例" + note],
+      ["负面占比（大模型）", "llm_negative_rate", v => pct(v), "大模型逐条判断为负面的一级评论比例" + note]);
   }
   $("charts").replaceChildren(...charts.map(([title, key, f, sub]) => {
     const host = h("div", { class: "chart" });
     const card = h("div", { class: "card pad" }, h("h3", {}, title), h("div", { class: "sub" }, sub), host);
+    const list = key.startsWith("llm_") ? withLLM : done;
     requestAnimationFrame(() => {
-      const values = done.map(i => i.summary[key] ?? 0);
+      const values = list.map(i => i.summary[key] ?? 0);
       lineChart(host, {
         series: [{ name: title, values, color: "var(--s1)" }],
-        xLabel: k => label(done[k]), yFormat: f, height: 170, area: false,
+        xLabel: k => label(list[k]), yFormat: f, height: 170, area: false,
         markers: values.map((v, k) => ({ i: k, label: k === values.length - 1 ? f(v) : "" })),
       });
     });
