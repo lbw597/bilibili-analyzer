@@ -149,10 +149,15 @@ function renderTrends() {
     ["评论半衰期中位数", "median_half_life", hours, "一半评论在发布后多少小时内发出，越短说明热度来去越快"],
     ["凌晨评论占比", "late_night", v => pct(v), "0～6 点发出的评论比例"],
   ];
-  // 大模型指标只画做过大模型标注的期（新一期可能还没标）
-  const withLLM = done.filter(i => i.summary.llm_positive_rate != null);
+  // 大模型指标只画做过大模型标注、且用同一个模型的期（不同模型口径不同，放在一张图里会误导）
+  const labeled = done.filter(i => i.summary.llm_positive_rate != null);
+  const models = labeled.map(i => i.summary.llm_model || "");
+  const main = models.sort((a, b) => models.filter(m => m === b).length - models.filter(m => m === a).length)[0];
+  const withLLM = labeled.filter(i => (i.summary.llm_model || "") === main);
+  const others = labeled.filter(i => (i.summary.llm_model || "") !== main);
   if (withLLM.length >= 2) {
-    const note = withLLM.length < done.length ? `（只含做过大模型分析的 ${withLLM.length} 期）` : "";
+    const note = (withLLM.length < done.length ? `（只含用 ${main || "同一模型"} 标注的 ${withLLM.length} 期` +
+      (others.length ? `；${others.map(label).join("、")}用的模型不同，未计入` : "") + "）" : "");
     charts.splice(5, 0, ["正面占比（大模型）", "llm_positive_rate", v => pct(v), "大模型逐条判断为正面的一级评论比例" + note],
       ["负面占比（大模型）", "llm_negative_rate", v => pct(v), "大模型逐条判断为负面的一级评论比例" + note]);
   }

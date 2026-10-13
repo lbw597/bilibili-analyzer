@@ -507,12 +507,14 @@ LLM_EXAMPLE_KINDS = [("neutral", "negative"), ("neutral", "positive"), ("positiv
 
 
 def _llm_model_label(tag: str) -> str:
-    """标注存储名转成展示用的名字：cn:deepseek-v4.1-flash+think → DeepSeek v4.1-flash（开思考）"""
-    name, _, variant = tag.partition("+")
+    """标注存储名转成展示用的名字：cn:deepseek-v4.1-flash+think → DeepSeek v4.1-flash（开思考）；
+    qwen3.8-27b+hint → qwen3.8-27b（补充说明）"""
+    name, *variants = tag.split("+")
     name = name.split(":", 1)[-1]
     if name.startswith("deepseek-"):
         name = "DeepSeek " + name[len("deepseek-"):]
-    return name + {"think": "（开思考）", "nothink": "（关思考）"}.get(variant, "")
+    notes = [{"think": "开思考", "nothink": "关思考", "hint": "补充说明"}.get(v, v) for v in variants]
+    return name + (f"（{'，'.join(notes)}）" if notes else "")
 
 
 def _llm_summary(videos: list[dict]) -> dict | None:
@@ -656,6 +658,7 @@ def analyze_run(run_dir: str, embed_media: bool = True) -> dict:
     if llm:
         summary["llm_positive_rate"] = llm["positive_rate"]
         summary["llm_negative_rate"] = llm["negative_rate"]
+        summary["llm_model"] = llm["model_label"]
     return {
         "run_dir": os.path.basename(os.path.normpath(run_dir)),
         "series": _complete_series(_series_info(run_dir, state) or {}),

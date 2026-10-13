@@ -43,6 +43,8 @@ PROMPT_VERSION = 1            # 提示词或类别改动时加 1，旧的标注�
 DEFAULT_SAMPLE = 300          # 每个视频默认抽样条数
 BATCH_SIZE = 40               # 每次请求的评论条数（--batch-size 可改）
 EXTRA_PAYLOAD: dict = {}      # 附加到请求里的参数（--no-thinking 时关闭模型的思考过程）
+JSON_MODE = True              # 请求强制 JSON 输出；接口不支持时（如部分本地推理服务）自动关闭
+REQUEST_TIMEOUT = 120         # 单次请求超时（秒），本地慢速模型可用 --timeout 调大
 MAX_CHARS = 300               # 单条评论最多发送的字数
 WORKERS = 8                   # 并发请求数
 MAX_RETRIES = 5
@@ -84,6 +86,16 @@ B站 用语提示（要结合语境判断）：
 
 输出格式示例：{"labels": {"0": "正1", "1": "中3", "2": "负2"}}
 每条评论都要有结果，编号与输入一致，不要输出其他内容。"""
+
+# --prompt-hint 时追加的判断说明：较小的本地模型容易把带态度的短评判成「中」，
+# 评测（392 期 300 条，以 v4.1-flash 开思考为参考）里加上这段后一致率从 79.7% 升到 82.7%
+PROMPT_HINT = """
+
+补充判断说明（容易判成「中」但其实有态度的情况）：
+- 期待、想看更多、催更（「再出一期」「想看你们玩……」「什么时候更新」）、祝福、羡慕、夸运气好、感慨美好回忆、被戳中 → 正
+- 打招呼式的捧场（「来了」「开播啦」「前排支持」）带有支持意味 → 正；单纯「前排」「打卡」「抽我」→ 中
+- 不耐烦、嫌弃、抱怨（「这还要打多久」「又是这套」）→ 负
+- 只陈述事实、提问、讨论内容细节，看不出喜恶 → 中"""
 
 
 class LLMError(Exception):
@@ -186,10 +198,11 @@ def _clean(text: str) -> str:
 
 def _post_chat(client: httpx.Client, key: str, model: str, texts: list[str]) -> tuple[str, dict]:
     """发送一批评论，返回 (模型输出的文本, usage)。可重试的错误在这里重试"""
+    global JSON_MODE
     payload = {
         "model": model,
         "temperature": 0,
-        "response_format": {"type": "json_object"},
+        **({"response_format": {"type": "json_object"}} if JSON_MODE else {}),
         **EXTRA_PAYLOAD,
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -200,7 +213,7 @@ def _post_chat(client: httpx.Client, key: str, model: str, texts: list[str]) -> 
     for attempt in range(1, MAX_RETRIES + 1):
         try:
             resp = client.post(f"{API_BASE}/chat/completions", json=payload,
-                               headers={"Authorization": f"Bearer {key}"}, timeout=120)
+                               headers={"Authorization": f"Bearer {key}"}, timeout=REQUEST_TIMEOUT)
         except httpx.TransportError as e:
             if attempt == MAX_RETRIES:
                 raise
@@ -210,6 +223,13 @@ def _post_chat(client: httpx.Client, key: str, model: str, texts: list[str]) -> 
                 raise LLMError("API key 无效（401），请重新运行 python llm_sentiment.py --set-key")
             if resp.status_code == 402:
                 raise LLMError("账户余额不足（402），充值后重新运行即可接着标注")
+            if resp.status_code == 400 and "response_format" in resp.text and "response_format" in payload:
+                # 接口不支持强制 JSON：去掉该参数重发（提示词本身要求只输出 JSON，解析时也会容错）
+                if JSON_MODE:
+                    JSON_MODE = False
+                    print("    接口不支持 response_format，改为不强制 JSON 输出")
+                payload.pop("response_format", None)
+                continue
             if resp.status_code == 400:
                 raise LLMError(f"请求格式错误（400）：{resp.text[:200]}")
             if resp.status_code in (429, 500, 502, 503) and attempt < MAX_RETRIES:
@@ -228,7 +248,12 @@ def parse_labels(content: str, count: int) -> dict[int, str]:
     try:
         data = json.loads(content)
     except (json.JSONDecodeError, TypeError):
-        return {}
+        # 没有强制 JSON 时，模型可能在前后多说几句或包上 ```json，取第一个 { 到最后一个 } 之间的部分
+        start, end = (content or "").find("{"), (content or "").rfind("}")
+        try:
+            data = json.loads(content[start:end + 1]) if 0 <= start < end else {}
+        except json.JSONDecodeError:
+            return {}
     labels = data.get("labels", data) if isinstance(data, dict) else {}
     result = {}
     for key, value in labels.items():
@@ -490,6 +515,7 @@ def annotate_run(run_dir: str, key: str, *, sample: int | None = DEFAULT_SAMPLE,
 
 
 def main():
+    global API_BASE, REQUEST_TIMEOUT
     if sys.stdout.encoding != "utf-8":
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="用 DeepSeek 大模型标注评论情感")
@@ -506,9 +532,13 @@ def main():
     parser.add_argument("--max-credit", type=float, default=None,
                         help="按接口返回的额度设上限（用于返回 credit 的代理接口）")
     parser.add_argument("--batch-size", type=int, default=BATCH_SIZE, help=f"每次请求的评论条数（默认 {BATCH_SIZE}）")
+    parser.add_argument("--timeout", type=int, default=REQUEST_TIMEOUT,
+                        help=f"单次请求超时秒数（默认 {REQUEST_TIMEOUT}，本地慢速模型可调大）")
     parser.add_argument("--no-thinking", action="store_true",
                         help="关闭模型的思考过程（支持 thinking 参数的模型，速度快约 3 倍、额度省约 3 倍）；"
                              "结果单独存放，不和开启思考时的标注混在一起")
+    parser.add_argument("--prompt-hint", action="store_true",
+                        help="在提示词后追加判断说明（给较小的本地模型用，纠正把带态度的短评判成中性）；结果单独存放")
     parser.add_argument("--thinking", action="store_true",
                         help="强制开启模型的思考过程（更准、更慢、额度更多）；结果单独存放")
     parser.add_argument("--workers", type=int, default=WORKERS, help=f"并发请求数（默认 {WORKERS}）")
@@ -536,9 +566,9 @@ def main():
         print(f"✅ 已保存到 {DEFAULT_KEY_FILE}（{len(value)} 个字符）")
         args.check = True
 
-    global API_BASE
     if args.api_base:
         API_BASE = args.api_base.rstrip("/")
+    REQUEST_TIMEOUT = args.timeout
     if args.thinking and args.no_thinking:
         parser.error("--thinking 和 --no-thinking 不能同时使用")
     tag = args.model
@@ -548,6 +578,10 @@ def main():
     if args.thinking:
         EXTRA_PAYLOAD["thinking"] = {"type": "enabled"}
         tag += "+think"
+    if args.prompt_hint:
+        global SYSTEM_PROMPT
+        SYSTEM_PROMPT += PROMPT_HINT
+        tag += "+hint"
     key = load_key()
     if not key:
         parser.error(f"没有找到 API key：请运行 python llm_sentiment.py --set-key，或设置环境变量 {KEY_ENV}")

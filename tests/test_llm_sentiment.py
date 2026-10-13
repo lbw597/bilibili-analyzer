@@ -44,6 +44,28 @@ def test_parse_labels_filters_malformed_entries():
     assert llm_sentiment.decode("负2") == ("negative", "批评不满")
 
 
+def test_parse_labels_tolerates_text_around_json():
+    content = '好的，结果如下：\n```json\n{"labels": {"0": "正1", "1": "负2"}}\n```'
+    assert llm_sentiment.parse_labels(content, 2) == {0: "正1", 1: "负2"}
+
+
+def test_retries_without_json_mode_when_unsupported(monkeypatch):
+    monkeypatch.setattr(llm_sentiment, "JSON_MODE", True)
+    sent = []
+
+    class Client:
+        def post(self, url, json, headers, timeout):
+            sent.append("response_format" in json)
+            if "response_format" in json:
+                return httpx.Response(400, text='{"error":{"code":"response_format_not_supported"}}')
+            return httpx.Response(200, json={"choices": [{"message": {"content": '{"labels": {"0": "中4"}}'}}],
+                                             "usage": {}}, request=httpx.Request("POST", url))
+
+    content, _ = llm_sentiment._post_chat(Client(), "k", "m", ["一条评论"])
+    assert sent == [True, False] and llm_sentiment.parse_labels(content, 1) == {0: "中4"}
+    assert llm_sentiment.JSON_MODE is False
+
+
 def test_sample_is_stable_and_extends():
     comments = [{"rpid": i, "content": f"评论{i}"} for i in range(50)]
     small = {c["rpid"] for c in llm_sentiment.select_comments(comments, 10)}
