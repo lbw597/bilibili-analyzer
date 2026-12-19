@@ -16,11 +16,12 @@ from comments import comment_from_dict
 from danmaku import danmaku_from_dict
 from report_writer import generate_video_report, write_summary
 from stats import build_statistics
+from json_utils import atomic_write_json
 
 # 无法从原始评论/弹幕重新算出、需要从旧 stats.json 沿用的字段
 PRESERVED_KEYS = (
     "video_specs", "cover_path", "frame_results", "mcp_analysis",
-    "comment_collection", "video_info",
+    "comment_collection", "collection_metadata", "duration_seconds", "video_info",
 )
 
 _SUMMARY_TITLE_RE = re.compile(r"^# 每周必看 第(\d+)期 — (.*?) 分析报告")
@@ -61,7 +62,12 @@ def rebuild_video(video_dir: str, title: str) -> dict | None:
     video_specs = old_stats.get("video_specs") or {}
     owner_mid = old_stats.get("owner_mid") or video_specs.get("owner_mid", 0)
 
-    stats = build_statistics(comments, danmaku, video_specs=video_specs, owner_mid=owner_mid)
+    # 旧版本可能把真实总时长只保存在 stats 顶层；显式传入，避免重建时
+    # 弹幕密度因为缺少 video_specs 而退化为 0。
+    stats = build_statistics(
+        comments, danmaku, video_specs=video_specs, owner_mid=owner_mid,
+        duration_seconds=old_stats.get("duration_seconds", 0),
+    )
     for key in PRESERVED_KEYS:
         if key in old_stats:
             stats[key] = old_stats[key]
@@ -73,8 +79,7 @@ def rebuild_video(video_dir: str, title: str) -> dict | None:
             if key in old_stats["comments"]:
                 stats["comments"][key] = old_stats["comments"][key]
 
-    with open(stats_path, "w", encoding="utf-8") as f:
-        json.dump(stats, f, ensure_ascii=False, indent=2)
+    atomic_write_json(stats_path, stats)
 
     content_prompts = _load_json(os.path.join(video_dir, "content_prompts.json"), {})
     generate_video_report(stats, video_dir, title, content_prompts)

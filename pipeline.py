@@ -7,19 +7,22 @@ import json
 import os
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 
 from adaptive_retry import (
     AdaptiveRateLimiter, RetryQueue,
     create_comment_limiter, create_danmaku_limiter, create_inter_video_limiter,
 )
+from bili_auth import DEFAULT_SESSDATA_FILE, load_sessdata
 from checkpoint_manager import CheckpointManager
-from comments import fetch_comments, fetch_comments_full, fetch_comments_maximized
+from comments import (
+    comment_from_dict, fetch_comments, fetch_comments_full, fetch_comments_maximized,
+)
 from content_analyzer import (
     build_content_prompts, capture_frames, download_cover, fetch_hardware_params,
     generate_mcp_task_list,
 )
-from danmaku import fetch_video_danmaku
+from danmaku import danmaku_from_dict, fetch_video_danmaku
 from ranking import VideoInfo, fetch_weekly_videos, get_latest_series_number, get_series_info
 from report_writer import generate_video_report, write_summary
 from runs import completed_summary_entries, find_resumable_dir, load_resume_state
@@ -28,6 +31,7 @@ from weekly_report import generate_weekly_report, refresh_later_reports
 
 # 评论每种排序默认最多采集的页数（每页 20 条）
 DEFAULT_COMMENT_PAGES = 100
+COLLECTION_SCHEMA_VERSION = 1
 # 连续失败这么多个视频就暂停：多半是网络或限流问题还没过去，继续只会把后面的视频都刷成失败
 MAX_CONSECUTIVE_FAILURES = 3
 
@@ -54,6 +58,10 @@ class VideoJob:
     comments: list = field(default_factory=list)
     comment_stats_info: dict | None = None
     danmaku: list = field(default_factory=list)
+    danmaku_collection_info: dict = field(default_factory=dict)
+    previous_stats: dict = field(default_factory=dict)
+    reused_previous_comments: bool = False
+    reused_previous_danmaku: bool = False
     failures: dict = field(default_factory=dict)  # {"comments" | "danmaku": 错误信息}
     stats: dict = field(default_factory=dict)
     content_prompts: dict = field(default_factory=dict)
@@ -104,9 +112,25 @@ def fetch_video_comments(aid: int, *, full: bool, maximize: bool, max_pages: int
                   f"新增{info['mode3_count'] - info['overlap_count']}条")
     else:
         print("  采集评论...", end=" ")
-        comments, total = fetch_comments(aid, max_pages=max_pages, limiter=limiter)
-        info = None
+        comments, total = fetch_comments(
+            aid, max_pages=max_pages, limiter=limiter, raise_on_incomplete=True,
+        )
+        info = {
+            "strategy": "time",
+            "bounded": True,
+            "complete": False,
+            "max_pages": max_pages,
+            "collected": len(comments),
+            "reported_total": total,
+        }
         print(f"✓ {len(comments)} 条主评论 / {total} 总计")
+    if info is not None:
+        info.setdefault("sub_replies", sum(c.rcount for c in comments))
+        if total:
+            covered = len(comments) + info["sub_replies"]
+            info["coverage_ratio"] = round(min(1.0, covered / total), 4)
+        else:
+            info["coverage_ratio"] = None
     return comments, total, info
 
 
@@ -140,13 +164,78 @@ def _collect_danmaku(job: VideoJob, limiter: AdaptiveRateLimiter = None):
     pages = _danmaku_pages(job)
     print(f"  采集弹幕{f'({len(pages)}P)' if len(pages) > 1 else ''}...", end=" ")
     danmaku = []
+    page_infos = []
+    page_errors = []
     for cid, duration, offset_ms in pages:
-        page_danmaku = fetch_video_danmaku(cid, duration, limiter=limiter)
+        page_info = {"cid": cid, "duration_seconds": duration, "offset_ms": offset_ms}
+        try:
+            page_danmaku = fetch_video_danmaku(cid, duration, limiter=limiter,
+                                               segment_stats=page_info)
+        except Exception as exc:
+            page_errors.append(f"cid={cid}: {exc}")
+            page_danmaku = []
+        finally:
+            page_infos.append(page_info)
         for d in page_danmaku:
             d.progress += offset_ms
         danmaku.extend(page_danmaku)
     job.danmaku = danmaku
+    job.danmaku_collection_info = {
+        "pages": page_infos,
+        "segment_count": sum(p.get("segment_count", 0) for p in page_infos),
+        "failed_segments": sum((p.get("failed_segments", []) for p in page_infos), []),
+        "failed_count": sum(p.get("failed_count", 0) for p in page_infos),
+        "collected": len(danmaku),
+    }
     print(f"✓ {len(job.danmaku)} 条弹幕")
+    if page_errors or job.danmaku_collection_info["failed_count"]:
+        details = "; ".join(page_errors) or (
+            f"失败分段 {job.danmaku_collection_info['failed_segments']}"
+        )
+        raise RuntimeError(f"弹幕分段未完整采集: {details}")
+
+
+def _restore_previous_inputs(job: VideoJob):
+    """When a refresh fails, reuse the prior raw snapshot instead of replacing it with empty/partial data."""
+    if not job.failures:
+        return
+    if not job.previous_stats:
+        path = os.path.join(job.output_dir, "stats.json")
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                loaded = json.load(handle)
+            if isinstance(loaded, dict):
+                job.previous_stats = loaded
+        except (OSError, json.JSONDecodeError):
+            job.previous_stats = {}
+
+    for operation, filename, converter, attribute in (
+        ("comments", "comments.json", comment_from_dict, "comments"),
+        ("danmaku", "danmaku.json", danmaku_from_dict, "danmaku"),
+    ):
+        if operation not in job.failures:
+            continue
+        path = os.path.join(job.output_dir, filename)
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                raw = json.load(handle)
+            if not isinstance(raw, list) or not raw:
+                continue
+            values = [converter(row) for row in raw if isinstance(row, dict)]
+        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+            continue
+        if not values:
+            continue
+        setattr(job, attribute, values)
+        if operation == "comments":
+            job.reused_previous_comments = True
+            job.comment_stats_info = job.previous_stats.get("comment_collection")
+        else:
+            job.reused_previous_danmaku = True
+
+    if not job.video_specs:
+        job.video_specs = job.previous_stats.get("video_specs", {}) or {}
+    job.cover_path = job.cover_path or job.previous_stats.get("cover_path")
 
 
 def _capture_peak_frames(job: VideoJob, peaks: list[dict]) -> list[dict]:
@@ -177,8 +266,11 @@ def _capture_peak_frames(job: VideoJob, peaks: list[dict]) -> list[dict]:
 def _analyze_and_save(job: VideoJob, checkpoint: CheckpointManager = None):
     """统计分析 + 高潮帧 + 保存结果 + 生成报告，并按是否有失败项更新断点状态"""
     video = job.video
+    total_duration = (sum((p.get("duration") or 0 for p in job.video_specs.get("pages", [])))
+                      or job.video_specs.get("duration_seconds") or video.duration)
     stats = build_statistics(job.comments, job.danmaku,
-                             video_specs=job.video_specs, owner_mid=job.owner_mid)
+                             video_specs=job.video_specs, owner_mid=job.owner_mid,
+                             duration_seconds=total_duration)
     stats["video_info"] = {
         "title": video.title, "bvid": job.bvid, "owner_name": video.owner_name,
         "view": video.view, "like": video.like, "coin": video.coin,
@@ -187,6 +279,24 @@ def _analyze_and_save(job: VideoJob, checkpoint: CheckpointManager = None):
     # 附加评论采集统计
     if job.comment_stats_info:
         stats["comment_collection"] = job.comment_stats_info
+    collection_info = job.comment_stats_info or {}
+    stats["collection_metadata"] = {
+        "schema_version": COLLECTION_SCHEMA_VERSION,
+        "collected_at_utc": datetime.now(timezone.utc).isoformat(),
+        "comment_strategy": collection_info.get("strategy", "unknown"),
+        "comment_bounded": collection_info.get("bounded", collection_info.get("strategy") != "full"),
+        "comment_complete": collection_info.get("complete", collection_info.get("strategy") == "full"),
+        "comment_collected": collection_info.get("collected"),
+        "comment_reported_total": collection_info.get("reported_total"),
+        "comment_coverage_ratio": collection_info.get("coverage_ratio"),
+        "comment_max_pages": (collection_info.get("max_pages") or
+                               collection_info.get("max_pages_per_mode")),
+        "login_cookie_present": bool(load_sessdata(DEFAULT_SESSDATA_FILE, required=False)),
+        "danmaku": job.danmaku_collection_info,
+        "reused_previous_comments": job.reused_previous_comments,
+        "reused_previous_danmaku": job.reused_previous_danmaku,
+        "failed_operations": sorted(job.failures),
+    }
 
     # ── 内容分析：弹幕高潮帧截取 ──
     frame_results = []
@@ -208,9 +318,10 @@ def _analyze_and_save(job: VideoJob, checkpoint: CheckpointManager = None):
         # 保存提示词供后续 MCP 分析
         if job.content_prompts:
             os.makedirs(job.output_dir, exist_ok=True)
-            with open(os.path.join(job.output_dir, "content_prompts.json"), "w",
-                      encoding="utf-8") as f:
-                json.dump(job.content_prompts, f, ensure_ascii=False, indent=2)
+            # 使用共享原子 JSON 写入，避免进程中断留下半个提示词文件。
+            from json_utils import atomic_write_json
+            atomic_write_json(os.path.join(job.output_dir, "content_prompts.json"),
+                              job.content_prompts)
         stats["video_specs"] = job.video_specs
         stats["cover_path"] = job.cover_path
         stats["frame_results"] = frame_results
@@ -275,6 +386,9 @@ def process_video(video: VideoInfo, output_base: str, no_content: bool = False,
         bvid=video.bvid, owner_mid=video.owner_mid,
     )
 
+    if checkpoint:
+        checkpoint.mark_video_started(video.aid, video.title)
+
     print(f"\n{'─' * 50}")
     print(f"🎬 {video.title}")
     print(f"   aid={video.aid}, cid={video.cid}, "
@@ -327,6 +441,8 @@ def process_video(video: VideoInfo, output_base: str, no_content: bool = False,
             job.failures["danmaku"] = str(e)
     else:
         print("  跳过弹幕 (无 cid 或时长为0)")
+
+    _restore_previous_inputs(job)
 
     if retry_queue:
         for op, err in job.failures.items():

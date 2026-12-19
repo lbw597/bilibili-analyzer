@@ -76,6 +76,10 @@
 const D = JSON.parse(document.getElementById("data").textContent);
 const complete = i => !i.planned || i.completed >= D.min_compare_completion * i.planned;
 const issues = D.issues;                       // 按期号升序
+// 历史汇总可能没有口径字段；缺失项必须参与聚合，避免一个未知期被
+// 其它期的 full 标签掩盖。
+const strategyLabels = [...new Set(issues.map(i => (i.summary && i.summary.comment_strategy_label) || "未知口径"))];
+const commentLabel = strategyLabels.length === 1 ? strategyLabels[0] : strategyLabels.length ? "混合口径" : "未知口径";
 const done = issues.filter(complete);
 const label = i => `第 ${i.series.number} 期`;
 const dateRange = i => (i.series.name || "").replace(/^\d{4}第\d+期\s*/, "");
@@ -87,7 +91,7 @@ function renderHeader() {
   $("subline").textContent = issues.length > 1
     ? `第 ${first.series.number}～${last.series.number} 期，共 ${issues.length} 期`
     : `第 ${first.series.number} 期`;
-  const tiles = [["期数", issues.length], ["视频", fmt(sum("videos"))], ["一级评论（全量）", wan(sum("comments"))],
+  const tiles = [["期数", issues.length], ["视频", fmt(sum("videos"))], ["一级评论（" + commentLabel + "）", wan(sum("comments"))],
     ["弹幕", wan(sum("danmaku"))], ["总播放", wan(sum("views"))]];
   $("kpis").replaceChildren(...tiles.map(([l, v]) => h("div", { class: "card kpi" },
     h("div", { class: "label" }, l), h("div", { class: "value" }, v))));
@@ -140,7 +144,7 @@ function renderTrends() {
   $("trend-lede").textContent = `每期的整体指标变化（把鼠标移到图上看具体数值）。` +
     (skipped ? `还在采集中的 ${skipped} 期不计入，采完后自动补上。` : "");
   const charts = [
-    ["一级评论（全量）", "comments", wan, "每期所有视频的一级评论合计"],
+    ["一级评论（" + commentLabel + "）", "comments", wan, "各期按实际采集口径汇总的一级评论数"],
     ["总播放", "views", wan, "采集时各视频播放量合计"],
     ["弹幕", "danmaku", wan, "播放器当前显示的弹幕合计"],
     ["正面评论占比", "positive_rate", v => pct(v), "情感分析判为正面的一级评论比例"],
@@ -207,7 +211,7 @@ function renderRegulars() {
 function renderMethod() {
   const items = [
     "每一期的数据来自对应的运行目录，同一期采集过多次时，用完成视频最多的那次。",
-    "评论为一级评论全量采集；情感分析基于词典、否定词规则和含义明确的表情，适合做横向比较，不适合逐条精确判断。",
+    "评论采集口径：" + commentLabel + "。情感分析基于词典、否定词规则和含义明确的表情，适合做横向比较，不适合逐条精确判断。",
     `完成度低于 ${Math.round(D.min_compare_completion * 100)}% 的期（例如还在采集中）标记为「采集中」，不计入趋势图，也不会被其他期用作对比。`,
     "每期周报的「和上期比」「梗雷达」会自动选用最近的完整的更早一期对比。",
   ];

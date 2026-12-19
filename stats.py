@@ -2,7 +2,6 @@
 统计分析模块
 词云、情感分析、热度曲线、弹幕类型分布等
 """
-import json
 import os
 import re
 from collections import Counter
@@ -23,6 +22,13 @@ BILIBILI_WORDS = (
 for _word in BILIBILI_WORDS:
     jieba.add_word(_word)
 from danmaku import Danmaku
+
+
+def danmaku_density_per_minute(total: int, duration_seconds: float) -> float:
+    """全片弹幕密度，统一按视频总时长计算，单位为条/分钟。"""
+    if total <= 0 or duration_seconds <= 0:
+        return 0.0
+    return round(total / (duration_seconds / 60), 1)
 
 
 # 停用词列表（segment_text 已过滤单字，这里只需要多字词）
@@ -474,7 +480,8 @@ def build_cross_video_comparison(all_video_data: list[dict]) -> dict:
 
 
 def build_statistics(comments: list[Comment], danmaku: list[Danmaku],
-                     video_specs: dict = None, owner_mid: int = 0) -> dict:
+                     video_specs: dict = None, owner_mid: int = 0,
+                     duration_seconds: float = 0) -> dict:
     """构建完整的统计数据"""
     stats = {}
     if owner_mid:
@@ -483,6 +490,11 @@ def build_statistics(comments: list[Comment], danmaku: list[Danmaku],
     # === 视频硬参数 ===
     if video_specs:
         stats["video_specs"] = video_specs
+    duration_seconds = (duration_seconds or
+                        sum((page.get("duration") or 0 for page in (video_specs or {}).get("pages", []))) or
+                        (video_specs or {}).get("duration_seconds") or 0)
+    if duration_seconds:
+        stats["duration_seconds"] = duration_seconds
 
     # === 评论统计 ===
     if comments:
@@ -550,9 +562,8 @@ def build_statistics(comments: list[Comment], danmaku: list[Danmaku],
             bucket = d.progress // 10000  # 10 秒一个桶
             time_buckets[bucket] += 1
 
-        # 弹幕密度（条/分钟）
-        total_minutes = max(d.progress for d in danmaku) / 60000 if danmaku else 1
-        density = total_danmaku / total_minutes if total_minutes > 0 else 0
+        # 弹幕密度（条/分钟），以真实视频总时长为分母。
+        density = danmaku_density_per_minute(total_danmaku, duration_seconds)
 
         # 弹幕池分布
         pool_counts = Counter(d.pool for d in danmaku)
@@ -562,7 +573,7 @@ def build_statistics(comments: list[Comment], danmaku: list[Danmaku],
 
         stats["danmaku"] = {
             "total": total_danmaku,
-            "density_per_minute": round(density, 1),
+            "density_per_minute": density,
             "mode_distribution": dict(mode_counts.most_common()),
             "pool_distribution": {
                 "普通": pool_counts.get(0, 0),
@@ -671,10 +682,11 @@ def save_results(
     """保存采集结果到文件"""
     os.makedirs(output_dir, exist_ok=True)
 
-    # 保存评论
+    from json_utils import atomic_write_json
+
+    # 失败重试时可能只有弹幕或只有评论；没有新数据时保留旧文件。
     if comments:
-        with open(os.path.join(output_dir, "comments.json"), "w", encoding="utf-8") as f:
-            json.dump([{
+        atomic_write_json(os.path.join(output_dir, "comments.json"), [{
                 "rpid": c.rpid,
                 "mid": c.mid,
                 "member_name": c.member_name,
@@ -691,12 +703,11 @@ def save_results(
                     "ctime": datetime.fromtimestamp(r.ctime).isoformat() if r.ctime else "",
                     "like": r.like,
                 } for r in c.replies],
-            } for c in comments], f, ensure_ascii=False, indent=2)
+            } for c in comments])
 
     # 保存弹幕
     if danmaku:
-        with open(os.path.join(output_dir, "danmaku.json"), "w", encoding="utf-8") as f:
-            json.dump([{
+        atomic_write_json(os.path.join(output_dir, "danmaku.json"), [{
                 "id": d.id,
                 "progress": d.progress,
                 "time": f"{d.progress // 60000}:{(d.progress % 60000) // 1000:02d}",
@@ -708,10 +719,9 @@ def save_results(
                 "ctime": datetime.fromtimestamp(d.ctime).isoformat() if d.ctime else "",
                 "weight": d.weight,
                 "pool": d.pool,
-            } for d in danmaku], f, ensure_ascii=False, indent=2)
+            } for d in danmaku])
 
     # 保存统计
-    with open(os.path.join(output_dir, "stats.json"), "w", encoding="utf-8") as f:
-        json.dump(stats, f, ensure_ascii=False, indent=2)
+    atomic_write_json(os.path.join(output_dir, "stats.json"), stats)
 
     print(f"\n结果已保存到: {output_dir}/")

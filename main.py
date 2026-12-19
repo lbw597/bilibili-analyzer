@@ -25,6 +25,24 @@ from recollect import recollect_comments
 from runs import RUN_START_MARKER
 
 
+def _int_at_least(value: str, minimum: int, name: str) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(f"{name} 必须是整数")
+    if parsed < minimum:
+        raise argparse.ArgumentTypeError(f"{name} 不能小于 {minimum}")
+    return parsed
+
+
+def _positive_int(value: str) -> int:
+    return _int_at_least(value, 1, "该参数")
+
+
+def _nonnegative_int(value: str) -> int:
+    return _int_at_least(value, 0, "该参数")
+
+
 def _check_login(required: bool) -> bool:
     """检查登录状态。未登录时每个视频每种排序只能拿到约 3 条评论
 
@@ -73,22 +91,22 @@ class _Tee:
 
 def main():
     parser = argparse.ArgumentParser(description="B站周热榜评论弹幕统计分析")
-    parser.add_argument("-s", "--series", type=int, default=None,
+    parser.add_argument("-s", "--series", type=_positive_int, default=None,
                         help="指定每周必看期号，不指定则获取最新一期")
-    parser.add_argument("-n", "--number", type=int, default=0,
+    parser.add_argument("-n", "--number", type=_nonnegative_int, default=0,
                         help="最多处理的视频数量 (默认0=全部)")
-    parser.add_argument("-l", "--limit", type=int, default=0,
+    parser.add_argument("-l", "--limit", type=_nonnegative_int, default=0,
                         help=f"评论每种排序最多采集的页数，每页20条 "
                              f"(默认0={DEFAULT_COMMENT_PAGES}页)")
     parser.add_argument("-o", "--output", type=str, default="./bilibili_output",
                         help="输出目录 (默认 ./bilibili_output)")
     parser.add_argument("--list", action="store_true",
                         help="仅列出现有期号列表")
-    parser.add_argument("--aid", type=int, default=None,
+    parser.add_argument("--aid", type=_positive_int, default=None,
                         help="直接指定视频 aid（跳过周热榜）")
-    parser.add_argument("--cid", type=int, default=None,
+    parser.add_argument("--cid", type=_positive_int, default=None,
                         help="直接指定视频 cid（配合 --aid 使用，不填则自动获取第一个分P）")
-    parser.add_argument("--duration", type=int, default=0,
+    parser.add_argument("--duration", type=_nonnegative_int, default=0,
                         help="视频时长（秒，配合 --aid 使用，不填则自动获取）")
     parser.add_argument("--title", type=str, default="",
                         help="视频标题（配合 --aid 使用）")

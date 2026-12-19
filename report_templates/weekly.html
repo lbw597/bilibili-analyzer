@@ -177,7 +177,8 @@ function renderHeader() {
   const dates = (ser.name || "").replace(/^\d{4}第\d+期\s*/, "");   // 期名形如「2026第391期 09.11 - 09.17」
   $("headline").textContent = ser.number ? `第 ${ser.number} 期` + (dates ? `：${dates}` : "") : "每周必看周报";
   $("insights-lede").textContent = `从 ${s.videos} 个视频的评论和弹幕里自动找出来的几条结论，每条都附证据。点「查看视频」看详情。`;
-  $("subline").textContent = `${s.videos} 个视频 · ${fmt(s.comments)} 条一级评论（全量） · ${fmt(s.danmaku)} 条弹幕`;
+  $("subline").textContent = s.videos + " 个视频 · " + fmt(s.comments) + " 条一级评论（" +
+    (s.comment_strategy_label || "未知口径") + "） · " + fmt(s.danmaku) + " 条弹幕";
   const prev = D.previous && D.previous.summary;
   const delta = (cur, old, fn) => prev ? `上期 ${fn(old)}` : "";
   const tiles = [
@@ -418,7 +419,8 @@ function renderCompare() {
 /* ── 方法 ── */
 function renderMethod() {
   const items = [
-    "评论为一级评论全量采集（按时间排序翻到最后一页）；接口给出的评论总数包含楼中楼回复，楼中楼只计数，不参与内容分析。",
+    "评论采集口径：" + (D.summary.comment_strategy_label || "未知口径") +
+      "。接口给出的评论总数包含楼中楼回复，楼中楼只计数，不参与内容分析。",
     "情感分析基于词典和否定词规则，并计入含义明确的表情（如 [星星眼] 算正面、[辣眼睛] 算负面；[笑哭]、[doge] 这类褒贬不定的不计）；适合在视频之间比较倾向，不适合逐条精确判断，没有明显情感词的评论判为中性。",
     `好评率、争议指数、评论半衰期、深夜评论等排行只统计一级评论不少于 ${D.min_comments} 条的视频，避免小样本的比例失真。`,
     "争议指数 = 负面评论占比（%）×（1 + 平均每条一级评论的楼中楼回复数）：差评多、而且吵得凶的视频数值高。",

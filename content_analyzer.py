@@ -336,7 +336,10 @@ def generate_mcp_task_list(output_base: str) -> str | None:
         mcp_manifest.json 的路径，如果没有任务则返回 None
     """
     import json
+    from json_utils import atomic_write_json
 
+    # 结果路径写成运行目录相对路径，清单可在不同工作目录下安全复用。
+    output_root = os.path.realpath(os.path.abspath(output_base))
     tasks = []
     for entry_name in sorted(os.listdir(output_base)):
         video_dir = os.path.join(output_base, entry_name)
@@ -363,7 +366,7 @@ def generate_mcp_task_list(output_base: str) -> str | None:
 
         # 封面任务
         if prompts.get("cover_abs_path") and os.path.isfile(prompts["cover_abs_path"]):
-            result_path = os.path.join(video_dir, "cover_analysis.json")
+            result_path_abs = os.path.join(video_dir, "cover_analysis.json")
             tasks.append({
                 "task_id": f"cover_{aid}",
                 "type": "cover",
@@ -372,8 +375,8 @@ def generate_mcp_task_list(output_base: str) -> str | None:
                 "video_dir": entry_name,
                 "image_path": prompts["cover_abs_path"],
                 "prompt": prompts.get("cover_prompt", ""),
-                "status": "completed" if os.path.isfile(result_path) else "pending",
-                "result_path": result_path,
+                "status": "completed" if os.path.isfile(result_path_abs) else "pending",
+                "result_path": os.path.relpath(result_path_abs, output_root),
             })
 
         # 帧任务
@@ -381,7 +384,7 @@ def generate_mcp_task_list(output_base: str) -> str | None:
             if not fp.get("image_abs_path") or not os.path.isfile(fp["image_abs_path"]):
                 continue
             time_str = fp.get("time", f"frame{fi}").replace(":", "m").replace(":", "s")
-            result_path = os.path.join(video_dir, f"frame_{time_str}_analysis.json")
+            result_path_abs = os.path.join(video_dir, f"frame_{time_str}_analysis.json")
             tasks.append({
                 "task_id": f"frame_{fi}_{aid}",
                 "type": "frame",
@@ -392,8 +395,8 @@ def generate_mcp_task_list(output_base: str) -> str | None:
                 "density": fp.get("density", 0),
                 "image_path": fp["image_abs_path"],
                 "prompt": fp.get("prompt", ""),
-                "status": "completed" if os.path.isfile(result_path) else "pending",
-                "result_path": result_path,
+                "status": "completed" if os.path.isfile(result_path_abs) else "pending",
+                "result_path": os.path.relpath(result_path_abs, output_root),
             })
 
     if not tasks:
@@ -401,15 +404,14 @@ def generate_mcp_task_list(output_base: str) -> str | None:
 
     manifest = {
         "generated_at": datetime.now().isoformat(),
-        "output_base": os.path.abspath(output_base),
+        "output_base": output_root,
         "total_tasks": len(tasks),
         "pending_tasks": sum(1 for t in tasks if t["status"] == "pending"),
         "completed_tasks": sum(1 for t in tasks if t["status"] == "completed"),
         "tasks": tasks,
     }
 
-    manifest_path = os.path.join(output_base, "mcp_manifest.json")
-    with open(manifest_path, "w", encoding="utf-8") as f:
-        json.dump(manifest, f, ensure_ascii=False, indent=2)
+    manifest_path = os.path.join(output_root, "mcp_manifest.json")
+    atomic_write_json(manifest_path, manifest)
 
     return manifest_path

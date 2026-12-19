@@ -23,7 +23,14 @@ from datetime import datetime
 from llm_sentiment import available_tags, decode as decode_llm_label, read_label_file
 from rebuild import _load_json, _series_info, _video_dirs
 from report_writer import _resolve_asset
-from stats import EMOJI_RE, analyze_sentiment, extract_emojis, segment_text
+from json_utils import atomic_write_json
+from stats import (
+    EMOJI_RE,
+    analyze_sentiment,
+    danmaku_density_per_minute,
+    extract_emojis,
+    segment_text,
+)
 
 TEMPLATE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "report_templates")
 OUTPUT_NAME = "weekly_report.html"
@@ -71,6 +78,26 @@ def _clip(text: str, limit: int) -> str:
 def _seconds(label: str) -> int:
     minutes, seconds = label.split(":")
     return int(minutes) * 60 + int(seconds)
+
+
+def _comment_strategy(stats: dict) -> tuple[str, str]:
+    """从保存的采集元信息得到机器值和用户可读标签。
+
+    旧运行目录没有 comment_collection 时必须显示未知，不能把历史数据推断成全量。
+    """
+    collection = stats.get("comment_collection") or {}
+    strategy = collection.get("strategy")
+    if strategy == "full":
+        return strategy, "全量（按时间排序翻到末页）"
+    if strategy == "maximized":
+        pages = collection.get("max_pages_per_mode")
+        suffix = f"，每种排序最多 {pages} 页" if pages else ""
+        return strategy, f"最新+最热样本{suffix}"
+    if strategy == "time":
+        pages = collection.get("max_pages")
+        suffix = f"，最多 {pages} 页" if pages else ""
+        return strategy, f"按时间排序样本{suffix}"
+    return "unknown", "未知"
 
 
 def _thumbnail(path: str | None, width: int = 360, quality: int = 72) -> str | None:
@@ -234,9 +261,13 @@ def analyze_video(video_dir: str, aid: int, title_hint: str, embed_media: bool,
     bucket_count = max(buckets) + 1 if buckets else 0
     heat = [sum(buckets[i].values()) for i in range(bucket_count)]
     heat_samples = [[_clip(t, 18) for t, _ in buckets[i].most_common(2)] for i in range(bucket_count)]
-    duration = specs.get("duration_seconds") or 0
-    minutes = (bucket_count * 10 / 60) or (duration / 60)
-    danmaku_density = len(danmaku) / minutes if minutes else 0
+    # 密度统一按视频真实总时长计算；旧数据没有时长时 helper 返回 0，避免用
+    # “最后一条弹幕所在位置”伪造另一种口径。
+    duration = (stats.get("duration_seconds") or
+                sum((p.get("duration") or 0 for p in pages)) or
+                specs.get("duration_seconds"))
+    danmaku_density = danmaku_density_per_minute(len(danmaku), duration)
+    comment_strategy, comment_strategy_label = _comment_strategy(stats)
 
     # 弹幕高潮（名场面）与截图
     frames = {fr.get("timestamp_info", {}).get("time"): fr.get("frame_path")
@@ -284,6 +315,8 @@ def analyze_video(video_dir: str, aid: int, title_hint: str, embed_media: bool,
         "view": info.get("view", 0), "like": info.get("like", 0),
         "coin": info.get("coin", 0), "favorite": info.get("favorite", 0),
         "duration": duration,
+        "comment_strategy": comment_strategy,
+        "comment_strategy_label": comment_strategy_label,
         "cover": _thumbnail(_resolve_asset(stats.get("cover_path"), video_dir), 360)
                  if embed_media else None,
         "comments": count,
@@ -485,6 +518,15 @@ def _issue_summary(videos: list[dict]) -> dict:
     ranked = [v for v in videos if v["comments"] >= MIN_COMMENTS]
     half_lives = [v["half_life"] for v in ranked if v["half_life"] is not None]
     hour_share = _hour_share(videos)
+    strategies = {v.get("comment_strategy", "unknown") for v in videos}
+    if len(strategies) == 1:
+        strategy = next(iter(strategies))
+        labels = {v.get("comment_strategy_label", "未知") for v in videos}
+        strategy_label = next(iter(labels)) if len(labels) == 1 else "混合策略"
+    elif strategies:
+        strategy, strategy_label = "mixed", "混合策略"
+    else:
+        strategy, strategy_label = "unknown", "未知"
     return {
         "videos": len(videos),
         "comments": comments,
@@ -499,6 +541,8 @@ def _issue_summary(videos: list[dict]) -> dict:
         "copy_share": sum(v["copies"] for v in videos) / comments if comments else 0,
         "median_half_life": statistics.median(half_lives) if half_lives else None,
         "hour_share": hour_share,
+        "comment_strategy": strategy,
+        "comment_strategy_label": strategy_label,
     }
 
 
@@ -789,8 +833,7 @@ def generate_weekly_report(run_dir: str, compare_dir: str | None = None,
     output_path = output_path or os.path.join(run_dir, OUTPUT_NAME)
     with open(output_path, "w", encoding="utf-8") as f:
         f.write(_render("weekly.html", title, data))
-    with open(os.path.join(run_dir, DIGEST_NAME), "w", encoding="utf-8") as f:
-        json.dump(_digest(data, run_dir), f, ensure_ascii=False)
+    atomic_write_json(os.path.join(run_dir, DIGEST_NAME), _digest(data, run_dir))
     try:
         generate_index(os.path.dirname(os.path.normpath(run_dir)))
     except Exception as e:

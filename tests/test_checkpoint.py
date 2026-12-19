@@ -24,6 +24,18 @@ def test_failed_video_is_not_complete_even_with_stats_file(tmp_path):
     assert not reloaded.is_video_complete(2)
 
 
+def test_processing_video_is_not_recovered_as_complete(tmp_path):
+    checkpoint = CheckpointManager(str(tmp_path), series_number=1, total_videos=2)
+    checkpoint.mark_video_started(1, "处理中")
+    video_dir = tmp_path / "1_处理中"
+    video_dir.mkdir()
+    (video_dir / "stats.json").write_text(json.dumps({"partial": True}), encoding="utf-8")
+
+    reloaded = CheckpointManager(str(tmp_path), series_number=1, total_videos=2)
+    assert reloaded._state["videos"]["1"]["state"] == "processing"
+    assert not reloaded.is_video_complete(1)
+
+
 def _make_run(root, name, series, completed):
     run = root / name
     run.mkdir()

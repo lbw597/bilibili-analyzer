@@ -8,6 +8,7 @@ import json
 import os
 
 from checkpoint_manager import CheckpointManager
+from json_utils import atomic_write_json
 
 # 评论重采的进度文件（放在运行目录下，支持中断后继续）
 RECOLLECT_STATE_FILE = "comments_recollect.json"
@@ -128,7 +129,4 @@ def load_recollect_state(run_dir: str) -> dict:
 def save_recollect_state(run_dir: str, state: dict):
     """原子写入重采进度"""
     path = os.path.join(run_dir, RECOLLECT_STATE_FILE)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    atomic_write_json(path, state)

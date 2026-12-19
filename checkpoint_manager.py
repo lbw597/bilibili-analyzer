@@ -7,6 +7,8 @@ import json
 import time
 from datetime import datetime, timezone
 
+from json_utils import atomic_write_json
+
 
 class CheckpointManager:
     """管理采集进度，支持断点续传"""
@@ -56,17 +58,13 @@ class CheckpointManager:
                 self._state = json.load(f)
         except (json.JSONDecodeError, OSError):
             self._state = {"videos": {}}
+        if not isinstance(self._state, dict) or not isinstance(self._state.get("videos"), dict):
+            self._state = {"videos": {}}
 
     def _save(self):
         """原子写入清单"""
         self._state["last_updated"] = datetime.now(timezone.utc).isoformat()
-        tmp = self.manifest_path + ".tmp"
-        try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self._state, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, self.manifest_path)  # 原子操作
-        except OSError:
-            pass
+        atomic_write_json(self.manifest_path, self._state)
 
     def _ensure_video_entry(self, aid: int, title: str = "") -> dict:
         """获取或创建视频条目"""
@@ -113,7 +111,9 @@ class CheckpointManager:
                 entry_key = str(aid)
                 existing = self._state["videos"].get(entry_key, {})
                 # 标记为 failed 的视频虽然可能写出了部分 stats.json，但需要重新采集
-                if existing.get("state") not in ("completed", "failed"):
+                # processing 表示程序可能在写入 stats.json 后、最终提交状态前崩溃；
+                # 不能仅凭旧/部分 stats 推断本次运行成功。
+                if existing.get("state") not in ("completed", "failed", "processing"):
                     title = parts[1] if len(parts) > 1 else ""
                     self._state["videos"][entry_key] = {
                         "aid": aid,
@@ -137,8 +137,8 @@ class CheckpointManager:
         entry = self._state["videos"].get(str(aid), {})
         if entry.get("state") == "completed":
             return True
-        if entry.get("state") == "failed":
-            return False  # 部分数据采集失败，即使磁盘上有 stats.json 也要重跑
+        if entry.get("state") in ("failed", "processing"):
+            return False  # 部分数据或处理中，即使磁盘上有 stats.json 也要重跑
 
         # 再查磁盘（处理清单丢失的情况）
         if not os.path.isdir(self.output_base):
@@ -159,6 +159,17 @@ class CheckpointManager:
     def is_video_failed(self, aid: int) -> bool:
         """检查视频是否已标记为失败"""
         return self._state["videos"].get(str(aid), {}).get("state") == "failed"
+
+    def mark_video_started(self, aid: int, title: str = ""):
+        """先把视频标记为处理中，崩溃恢复时不得把部分 stats 当作完成。"""
+        entry = self._ensure_video_entry(aid, title)
+        entry["state"] = "processing"
+        entry["output_dir"] = ""
+        entry["completed_at"] = None
+        entry["error"] = None
+        self._dirty = True
+        self._save()
+        self._dirty = False
 
     def mark_video_complete(self, aid: int, output_dir: str = "",
                             stats_summary: dict = None, title: str = ""):

@@ -56,6 +56,8 @@ def test_build_report_data(tmp_path, monkeypatch):
 
     assert data["summary"]["videos"] == 3 and data["summary"]["comments"] == 180
     videos = {v["title"]: v for v in data["videos"]}
+    assert videos["视频甲"]["comment_strategy"] == "unknown"
+    assert data["summary"]["comment_strategy_label"] == "未知"
     assert videos["视频甲"]["positive_rate"] > videos["视频乙"]["positive_rate"]
     assert videos["视频乙"]["negative_rate"] > 0
     assert videos["视频甲"]["hourly"][0] == 2  # 发布后第 0 小时内 2 条（间隔半小时）
@@ -69,6 +71,24 @@ def test_build_report_data(tmp_path, monkeypatch):
 
     pair = data["overlap"]["pairs"][0]
     assert {pair["a"], pair["b"]} == {1, 2} and pair["shared"] == 30
+
+
+def test_comment_collection_strategy_is_reported_without_guessing(tmp_path):
+    run = tmp_path / "run"
+    run.mkdir()
+    _make_video(run, 1, "视频甲", "UP甲", ["太好看"] * 10, [1], ["好"])
+    stats_path = run / "1_视频甲" / "stats.json"
+    stats = json.loads(stats_path.read_text(encoding="utf-8"))
+    stats["comment_collection"] = {
+        "strategy": "maximized", "max_pages_per_mode": 100,
+        "collected": 50, "reported_total": 500,
+    }
+    stats_path.write_text(json.dumps(stats, ensure_ascii=False), encoding="utf-8")
+
+    video = weekly_report.analyze_video(str(run / "1_视频甲"), 1, "视频甲", embed_media=False)
+
+    assert video["comment_strategy"] == "maximized"
+    assert video["comment_strategy_label"] == "最新+最热样本，每种排序最多 100 页"
 
 
 def test_generate_writes_self_contained_html(tmp_path, monkeypatch):

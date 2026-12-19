@@ -202,6 +202,11 @@ def fetch_comments(
         client = _build_session()
 
     def stop_incomplete(reason: str):
+        """报告无法继续翻页的原因。
+
+        有界的普通采集允许调用方拿到已采集的样本；严格模式（整页采集、
+        或主流程的任一排序）必须把中断向上抛出，避免把部分数据误记为完成。
+        """
         if raise_on_incomplete:
             raise CommentsIncomplete(reason, len(comments))
 
@@ -271,10 +276,10 @@ def fetch_comments(
             try:
                 data = resp.json()
             except Exception:
+                reason = f"第 {page + 1} 页返回非 JSON 响应"
                 if len(comments) == 0:
                     print(f"  (评论区不可用: 非 JSON 响应)")
-                else:
-                    stop_incomplete(f"第 {page + 1} 页返回非 JSON 响应")
+                stop_incomplete(reason)
                 break
 
             if data["code"] != 0:
@@ -328,6 +333,7 @@ def fetch_comments(
 
             # 整页都是已采集过的评论：接口没有按游标翻页，继续请求只会得到重复数据
             if new_count == 0:
+                stop_incomplete(f"第 {page + 1} 页返回重复评论，无法继续翻页")
                 break
 
             page += 1
@@ -506,6 +512,7 @@ def fetch_comments_maximized(
     comments_mode2, total2 = fetch_comments(
         oid, comment_type=comment_type,
         max_pages=max_pages_per_mode, sort_mode=2, limiter=limiter,
+        raise_on_incomplete=True,
     )
     stats["mode2_count"] = len(comments_mode2)
     stats["mode2_exhausted"] = len(comments_mode2) < max_pages_per_mode * 20
@@ -516,6 +523,7 @@ def fetch_comments_maximized(
     comments_mode3, total3 = fetch_comments(
         oid, comment_type=comment_type,
         max_pages=max_pages_per_mode, sort_mode=3, limiter=limiter,
+        raise_on_incomplete=True,
     )
     stats["mode3_count"] = len(comments_mode3)
     stats["mode3_exhausted"] = len(comments_mode3) < max_pages_per_mode * 20
@@ -529,6 +537,12 @@ def fetch_comments_maximized(
     stats["overlap_count"] = len(rpids_mode2 & rpids_mode3)
     stats["mode2_only"] = len(rpids_mode2 - rpids_mode3)
     stats["mode3_new"] = len(rpids_mode3 - rpids_mode2)
+    stats["strategy"] = "maximized"
+    stats["bounded"] = True
+    stats["complete"] = False
+    stats["max_pages_per_mode"] = max_pages_per_mode
+    stats["reported_total"] = max(total2, total3)
+    stats["collected"] = len(merged)
 
     # 使用更大的 total 值
     final_total = max(total2, total3, stats["deduped_total"])

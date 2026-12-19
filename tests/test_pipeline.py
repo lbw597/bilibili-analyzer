@@ -32,7 +32,8 @@ def test_failed_comments_are_retried_and_written_back(tmp_path, monkeypatch, cap
 
     monkeypatch.setattr(pipeline, "fetch_comments_maximized", fake_comments)
     monkeypatch.setattr(pipeline, "fetch_video_danmaku",
-                        lambda cid, duration, limiter=None: [make_danmaku(i * 1000) for i in range(30)])
+                        lambda cid, duration, limiter=None, segment_stats=None:
+                        [make_danmaku(i * 1000) for i in range(30)])
 
     checkpoint = CheckpointManager(str(tmp_path), series_number=1, total_videos=1)
     retry_queue = RetryQueue()
@@ -49,13 +50,16 @@ def test_failed_comments_are_retried_and_written_back(tmp_path, monkeypatch, cap
     assert checkpoint._state["videos"]["123"]["state"] == "completed"
     assert all_stats[0]["stats"]["comments"]["total"] == 1
     with open(os.path.join(job.output_dir, "stats.json"), encoding="utf-8") as f:
-        assert json.load(f)["comments"]["total"] == 1
+        saved = json.load(f)
+        assert saved["comments"]["total"] == 1
+        assert saved["collection_metadata"]["comment_strategy"] == "unknown"
+        assert saved["duration_seconds"] == 600
 
 
 def test_multi_part_danmaku_is_joined_on_one_timeline(monkeypatch, tmp_path):
     fetched = []
 
-    def fake_danmaku(cid, duration, limiter=None):
+    def fake_danmaku(cid, duration, limiter=None, segment_stats=None):
         fetched.append((cid, duration))
         return [make_danmaku(1000)]
 
@@ -378,7 +382,8 @@ def test_run_series_end_to_end(tmp_path, monkeypatch, capsys):
 
     monkeypatch.setattr(pipeline, "fetch_comments_maximized", fake_comments)
     monkeypatch.setattr(pipeline, "fetch_video_danmaku",
-                        lambda cid, duration, limiter=None: [make_danmaku(i * 2000) for i in range(40)])
+                        lambda cid, duration, limiter=None, segment_stats=None:
+                        [make_danmaku(i * 2000) for i in range(40)])
 
     pipeline.run_series(pipeline.RunOptions(
         output=str(tmp_path), series=77, run_name="20260101_000000",
@@ -391,6 +396,14 @@ def test_run_series_end_to_end(tmp_path, monkeypatch, capsys):
     assert attempts == {1: 1, 2: 2, 3: 1}
     assert (run / "report.md").read_text(encoding="utf-8").startswith("# 每周必看 第77期")
     assert (run / "weekly_report.html").is_file()
+    first_stats = json.loads((run / "1_视频1" / "stats.json").read_text(encoding="utf-8"))
+    assert first_stats["collection_metadata"]["comment_strategy"] == "unknown"
+    assert first_stats["duration_seconds"] == 120
+    report = (run / "weekly_report.html").read_text(encoding="utf-8")
+    payload = report.split('<script id="data" type="application/json">', 1)[1].split("</script>", 1)[0]
+    report_data = json.loads(payload)
+    assert report_data["summary"]["comment_strategy_label"] == "未知"
+    assert "全量" not in report_data["summary"]["comment_strategy_label"]
     out = capsys.readouterr().out
     assert "重试失败项" in out and "周报网页" in out
 

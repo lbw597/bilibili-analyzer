@@ -50,6 +50,9 @@ WORKERS = 8                   # 并发请求数
 MAX_RETRIES = 5
 MAX_FAILED_IN_ROW = 6         # 连续这么多批失败（重试用尽）就暂停整次运行
 DEFAULT_MAX_COST = 20.0       # 单次运行的花费上限（元）
+MAX_BATCH_SIZE = 1000         # 避免一次请求构造过大的 JSON payload
+MAX_WORKERS = 32              # 并发过高会放大限流和失败重试
+MAX_TIMEOUT = 24 * 60 * 60    # 单请求超时最多一天
 
 # DeepSeek 官网价格（元 / 百万 tokens），价格调整时改这里；只用于估算花费和 --max-cost 上限
 PRICE_INPUT_HIT = 0.2
@@ -100,6 +103,54 @@ PROMPT_HINT = """
 
 class LLMError(Exception):
     """接口返回无法重试的错误（key 无效、余额不足等）"""
+
+
+def _positive_int_arg(value: str) -> int:
+    """argparse 类型：只接受正整数，并给出一致的错误信息。"""
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("必须是正整数")
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("必须大于 0")
+    return parsed
+
+
+def _bounded_int_arg(value: str, *, maximum: int, name: str) -> int:
+    parsed = _positive_int_arg(value)
+    if parsed > maximum:
+        raise argparse.ArgumentTypeError(f"{name}不能超过 {maximum}")
+    return parsed
+
+
+def _positive_float_arg(value: str) -> float:
+    """argparse 类型：只接受有限的正浮点数，拒绝 nan/inf。"""
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("必须是正数")
+    if not (parsed > 0 and parsed < float("inf")):
+        raise argparse.ArgumentTypeError("必须是有限的正数")
+    return parsed
+
+
+def _validate_annotation_options(*, sample: int | None, max_cost: float,
+                                 max_credit: float | None, workers: int,
+                                 batch_size: int, timeout: int):
+    """校验 CLI 和程序化调用共用的标注参数。"""
+    if sample is not None and (not isinstance(sample, int) or sample < 1):
+        raise ValueError("sample 必须是正整数或 None")
+    if not isinstance(max_cost, (int, float)) or not (max_cost > 0 and max_cost < float("inf")):
+        raise ValueError("max_cost 必须是有限的正数")
+    if max_credit is not None and (not isinstance(max_credit, (int, float))
+                                   or not (max_credit > 0 and max_credit < float("inf"))):
+        raise ValueError("max_credit 必须是有限的正数")
+    if not isinstance(workers, int) or not 1 <= workers <= MAX_WORKERS:
+        raise ValueError(f"workers 必须在 1 到 {MAX_WORKERS} 之间")
+    if not isinstance(batch_size, int) or not 1 <= batch_size <= MAX_BATCH_SIZE:
+        raise ValueError(f"batch_size 必须在 1 到 {MAX_BATCH_SIZE} 之间")
+    if not isinstance(timeout, int) or not 1 <= timeout <= MAX_TIMEOUT:
+        raise ValueError(f"timeout 必须在 1 到 {MAX_TIMEOUT} 秒之间")
 
 
 # ── API key ─────────────────────────────────────────────
@@ -373,9 +424,9 @@ def _video_dirs(run_dir: str) -> list[tuple[str, str]]:
     return [(os.path.join(run_dir, entry), title) for _, entry, title in dirs(run_dir)]
 
 
-def estimate_cost(chars: int, texts: int) -> float:
+def estimate_cost(chars: int, texts: int, batch_size: int = BATCH_SIZE) -> float:
     """粗略估算：中文约 0.6 token/字，每条输出约 6 tokens，提示词大部分命中缓存"""
-    batches = max(1, texts // BATCH_SIZE + 1)
+    batches = max(1, (texts + batch_size - 1) // batch_size)
     miss = chars * 0.6 + texts * 4
     hit = batches * 600
     output = texts * 6
@@ -390,7 +441,11 @@ def annotate_run(run_dir: str, key: str, *, sample: int | None = DEFAULT_SAMPLE,
     tag 是标注结果的存储名（默认同模型名），同一模型换了参数（如关闭思考）时用不同的 tag 分开存"""
     official = API_BASE.rstrip("/") == OFFICIAL_BASE
     store = tag or model
-    batch_size = batch_size or BATCH_SIZE
+    if batch_size is None:
+        batch_size = BATCH_SIZE
+    _validate_annotation_options(sample=sample, max_cost=max_cost, max_credit=max_credit,
+                                 workers=workers, batch_size=batch_size,
+                                 timeout=REQUEST_TIMEOUT)
     jobs, batches = [], []
     for video_dir, title in _video_dirs(run_dir):
         try:
@@ -429,7 +484,7 @@ def annotate_run(run_dir: str, key: str, *, sample: int | None = DEFAULT_SAMPLE,
             if job.labels:
                 save_labels(job.video_dir, job.labels, store)
         return Usage()
-    budget = (f"预计约 ¥{estimate_cost(chars_total, texts_total):.2f}，上限 ¥{max_cost:.2f}" if official
+    budget = (f"预计约 ¥{estimate_cost(chars_total, texts_total, batch_size):.2f}，上限 ¥{max_cost:.2f}" if official
               else f"接口 {API_BASE}，模型 {model}" + (f"，额度上限 {max_credit:g}" if max_credit else ""))
     print(f"🤖 {name}: {len(jobs)} 个视频，待标注 {texts_total:,} 段文字（{len(batches)} 次请求），{budget}")
 
@@ -522,18 +577,22 @@ def main():
     parser.add_argument("run_dir", nargs="?", help="运行目录，如 bilibili_output/20260928_192613")
     parser.add_argument("--all", nargs="?", const="bilibili_output", default=None, metavar="OUTPUT_ROOT",
                         help="标注输出目录（默认 bilibili_output）下所有期")
-    parser.add_argument("--sample", type=int, default=DEFAULT_SAMPLE, help=f"每个视频抽样条数（默认 {DEFAULT_SAMPLE}）")
+    parser.add_argument("--sample", type=_positive_int_arg, default=DEFAULT_SAMPLE,
+                        help=f"每个视频抽样条数（默认 {DEFAULT_SAMPLE}，必须大于 0）")
     parser.add_argument("--full", action="store_true", help="标注全部一级评论（相同文字只发送一次）")
-    parser.add_argument("--max-cost", type=float, default=DEFAULT_MAX_COST,
-                        help=f"本次运行的花费上限，单位元（默认 {DEFAULT_MAX_COST:g}）")
+    parser.add_argument("--max-cost", type=_positive_float_arg, default=DEFAULT_MAX_COST,
+                        help=f"本次运行的花费上限，单位元（默认 {DEFAULT_MAX_COST:g}，必须大于 0）")
     parser.add_argument("--model", default=DEFAULT_MODEL, help=f"模型名（默认 {DEFAULT_MODEL}）")
     parser.add_argument("--api-base", default=None,
                         help=f"OpenAI 兼容接口地址（默认 DeepSeek 官方 {OFFICIAL_BASE}，如本机反代 http://127.0.0.1:7863/v1）")
-    parser.add_argument("--max-credit", type=float, default=None,
-                        help="按接口返回的额度设上限（用于返回 credit 的代理接口）")
-    parser.add_argument("--batch-size", type=int, default=BATCH_SIZE, help=f"每次请求的评论条数（默认 {BATCH_SIZE}）")
-    parser.add_argument("--timeout", type=int, default=REQUEST_TIMEOUT,
-                        help=f"单次请求超时秒数（默认 {REQUEST_TIMEOUT}，本地慢速模型可调大）")
+    parser.add_argument("--max-credit", type=_positive_float_arg, default=None,
+                        help="按接口返回的额度设上限（用于返回 credit 的代理接口，必须大于 0）")
+    parser.add_argument("--batch-size", type=lambda value: _bounded_int_arg(
+        value, maximum=MAX_BATCH_SIZE, name="batch-size"), default=BATCH_SIZE,
+        help=f"每次请求的评论条数（默认 {BATCH_SIZE}，范围 1-{MAX_BATCH_SIZE}）")
+    parser.add_argument("--timeout", type=lambda value: _bounded_int_arg(
+        value, maximum=MAX_TIMEOUT, name="timeout"), default=REQUEST_TIMEOUT,
+        help=f"单次请求超时秒数（默认 {REQUEST_TIMEOUT}，范围 1-{MAX_TIMEOUT}）")
     parser.add_argument("--no-thinking", action="store_true",
                         help="关闭模型的思考过程（支持 thinking 参数的模型，速度快约 3 倍、额度省约 3 倍）；"
                              "结果单独存放，不和开启思考时的标注混在一起")
@@ -541,7 +600,9 @@ def main():
                         help="在提示词后追加判断说明（给较小的本地模型用，纠正把带态度的短评判成中性）；结果单独存放")
     parser.add_argument("--thinking", action="store_true",
                         help="强制开启模型的思考过程（更准、更慢、额度更多）；结果单独存放")
-    parser.add_argument("--workers", type=int, default=WORKERS, help=f"并发请求数（默认 {WORKERS}）")
+    parser.add_argument("--workers", type=lambda value: _bounded_int_arg(
+        value, maximum=MAX_WORKERS, name="workers"), default=WORKERS,
+        help=f"并发请求数（默认 {WORKERS}，范围 1-{MAX_WORKERS}）")
     parser.add_argument("--no-report", action="store_true", help="标注完不重新生成周报")
     parser.add_argument("--set-key", action="store_true", help="输入并保存 DeepSeek API key（输入时不显示）")
     parser.add_argument("--clipboard", action="store_true",

@@ -32,6 +32,20 @@ def test_time_heatmap_covers_whole_video_and_fills_gaps():
     assert heatmap["0:00"] == 1 and heatmap["25:00"] == 1 and heatmap["12:30"] == 0
 
 
+def test_danmaku_density_uses_real_video_duration():
+    danmaku = [make_danmaku(10_000) for _ in range(60)]
+    result = stats.build_statistics(
+        [], danmaku, video_specs={"duration_seconds": 120},
+    )
+    assert stats.danmaku_density_per_minute(60, 120) == 30.0
+    assert result["duration_seconds"] == 120
+    assert result["danmaku"]["density_per_minute"] == 30.0
+
+
+def test_danmaku_density_without_duration_is_explicitly_unknown():
+    assert stats.danmaku_density_per_minute(10, 0) == 0.0
+
+
 def test_sentiment_curve_keeps_every_window():
     danmaku = [make_danmaku(minute * 60 * 1000, "好看") for minute in range(10)]
     curve = stats.build_statistics([], danmaku)["sentiment_curve"]

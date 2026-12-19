@@ -56,3 +56,18 @@ def test_rebuild_video_dedups_comments_and_keeps_old_fields(tmp_path):
     assert new_stats["comments"]["up_reply_rate"] == "10.0%"  # 旧格式无 mid，沿用旧值
     assert new_stats["mcp_analysis"] == {"cover": "封面描述"}
     assert (video_dir / "report.md").is_file()
+
+
+def test_rebuild_uses_saved_top_level_duration_for_density(tmp_path):
+    video_dir = tmp_path / "123_测试"
+    video_dir.mkdir()
+    stats.save_results([], [make_danmaku(0)], {}, str(video_dir))
+    (video_dir / "stats.json").write_text(json.dumps({
+        "duration_seconds": 120,
+        "video_info": {"title": "测试", "view": 1},
+    }, ensure_ascii=False), encoding="utf-8")
+
+    rebuilt = rebuild.rebuild_video(str(video_dir), "测试")
+
+    assert rebuilt["duration_seconds"] == 120
+    assert rebuilt["danmaku"]["density_per_minute"] == 0.5

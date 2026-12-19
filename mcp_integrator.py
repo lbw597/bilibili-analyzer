@@ -17,6 +17,8 @@ import json
 import argparse
 from datetime import datetime
 
+from json_utils import atomic_write_json, load_json
+
 # 确保 Windows GBK 终端能输出 emoji
 if sys.stdout.encoding != "utf-8":
     sys.stdout.reconfigure(encoding="utf-8")
@@ -25,6 +27,61 @@ if sys.stderr.encoding != "utf-8":
 
 # 确保能找到模块
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+
+def _root_path(output_base: str) -> str:
+    return os.path.realpath(os.path.abspath(output_base))
+
+
+def _safe_under_root(root: str, value: str, *, allow_root: bool = False) -> str | None:
+    """Resolve a manifest path and reject traversal, outside paths and symlink escapes."""
+    if not isinstance(value, str) or not value:
+        return None
+    candidate_input = value if os.path.isabs(value) else os.path.join(root, value)
+    candidate = os.path.realpath(os.path.abspath(candidate_input))
+    try:
+        inside = os.path.commonpath((root, candidate)) == root
+    except ValueError:
+        inside = False
+    if not inside or (candidate == root and not allow_root):
+        return None
+    return candidate
+
+
+def _safe_video_dir(root: str, value: str) -> str | None:
+    """Video directories in a manifest must be direct children of the run root."""
+    if not isinstance(value, str) or not value or os.path.isabs(value):
+        return None
+    candidate = _safe_under_root(root, value)
+    if not candidate or os.path.dirname(candidate) != root:
+        return None
+    return candidate
+
+
+def _safe_result_path(root: str, video_dir: str, value: str) -> str | None:
+    """Resolve a result path while keeping it inside its video directory.
+
+    New manifests store paths relative to the run root. Older manifests made
+    with a relative output_base stored paths relative to the process CWD;
+    try that legacy form only after the root-relative form, and apply the same
+    realpath boundary check to both candidates.
+    """
+    if not isinstance(value, str) or not value:
+        return None
+    candidates = [value] if os.path.isabs(value) else [
+        os.path.join(root, value),
+        os.path.abspath(value),  # legacy CWD-relative manifest
+    ]
+    for raw in candidates:
+        candidate = os.path.realpath(os.path.abspath(raw))
+        try:
+            if (os.path.commonpath((root, candidate)) != root or
+                    os.path.commonpath((video_dir, candidate)) != video_dir):
+                continue
+        except ValueError:
+            continue
+        return candidate
+    return None
 
 
 def cmd_generate(output_base: str) -> str | None:
@@ -93,76 +150,111 @@ def cmd_list(output_base: str):
 
 def cmd_apply(output_base: str):
     """读取 MCP 分析结果，合并到 stats.json 并重新生成报告"""
-    manifest_path = os.path.join(output_base, "mcp_manifest.json")
+    root = _root_path(output_base)
+    manifest_path = os.path.join(root, "mcp_manifest.json")
+    if _safe_under_root(root, manifest_path) != manifest_path:
+        print(f"⚠️ 清单路径越界或为外部符号链接: {manifest_path}")
+        return
     if not os.path.isfile(manifest_path):
         print(f"⚠️ 清单不存在: {manifest_path}")
         return
 
-    with open(manifest_path, "r", encoding="utf-8") as f:
-        manifest = json.load(f)
+    manifest = load_json(manifest_path, None)
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("tasks"), list):
+        print(f"⚠️ 清单格式无效: {manifest_path}")
+        return
 
     # 按 video_dir 分组
     from collections import defaultdict
     video_results = defaultdict(lambda: {"cover": None, "frames": []})
 
     for task in manifest["tasks"]:
-        result_path = task.get("result_path", "")
-        if not result_path or not os.path.isfile(result_path):
+        if not isinstance(task, dict):
+            continue
+        task_type = task.get("type")
+        if task_type not in ("cover", "frame"):
+            continue
+        video_dir = _safe_video_dir(root, task.get("video_dir", ""))
+        result_path = _safe_result_path(root, video_dir, task.get("result_path", "")) if video_dir else None
+        result_name = os.path.basename(result_path or "")
+        if (not result_path or os.path.dirname(result_path) != video_dir or
+                (task_type == "cover" and result_name != "cover_analysis.json") or
+                (task_type == "frame" and not (result_name.startswith("frame_")
+                                                and result_name.endswith("_analysis.json")))):
+            result_path = None
+        if not video_dir or not result_path or not os.path.isfile(result_path):
+            if task.get("result_path"):
+                print(f"⚠️ 跳过越界或不存在的 MCP 结果路径: {task.get('result_path')}")
             continue
 
-        try:
-            with open(result_path, "r", encoding="utf-8") as f:
-                result = json.load(f)
-        except (json.JSONDecodeError, OSError):
+        result = load_json(result_path, None)
+        if not isinstance(result, dict):
             continue
+        result_task_id = result.get("task_id")
+        if result_task_id is not None and result_task_id != task.get("task_id"):
+            print(f"⚠️ MCP 结果 task_id 不匹配，跳过: {task.get('task_id')}")
+            continue
+        analysis = result.get("analysis", result.get("description"))
+        if not isinstance(analysis, str):
+            print(f"⚠️ MCP 结果缺少字符串 analysis，跳过: {task.get('task_id')}")
+            continue
+        normalized = dict(result)
+        normalized["analysis"] = analysis
 
         if task["type"] == "cover":
-            video_results[task["video_dir"]]["cover"] = result
+            video_results[task["video_dir"]]["cover"] = (id(task), normalized)
         elif task["type"] == "frame":
             video_results[task["video_dir"]]["frames"].append({
+                "task_id": id(task),
                 "time": task.get("time", ""),
                 "density": task.get("density", 0),
-                "analysis": result.get("analysis", ""),
+                "analysis": analysis,
             })
 
     # 合并到 stats.json 并重新生成报告
     from report_writer import generate_video_report
 
     updated = 0
+    applied_tasks = set()
     for entry_name, vr in video_results.items():
-        video_dir = os.path.join(output_base, entry_name)
-        stats_path = os.path.join(video_dir, "stats.json")
+        video_dir = _safe_video_dir(root, entry_name)
+        stats_path = os.path.join(video_dir, "stats.json") if video_dir else ""
+        prompts_path = os.path.join(video_dir, "content_prompts.json") if video_dir else ""
+        if _safe_under_root(root, stats_path) != stats_path:
+            print(f"  ⚠️ 跳过越界 stats.json 符号链接: {stats_path}")
+            continue
+        if _safe_under_root(root, prompts_path) != prompts_path:
+            print(f"  ⚠️ 跳过越界 content_prompts.json 符号链接: {prompts_path}")
+            continue
         if not os.path.isfile(stats_path):
             continue
 
-        try:
-            with open(stats_path, "r", encoding="utf-8") as f:
-                stats = json.load(f)
-        except (json.JSONDecodeError, OSError):
+        stats = load_json(stats_path, None)
+        if not isinstance(stats, dict):
             continue
 
         # 合并 MCP 结果
         if "mcp_analysis" not in stats:
             stats["mcp_analysis"] = {}
         if vr["cover"]:
-            stats["mcp_analysis"]["cover"] = vr["cover"].get("analysis", "")
+            stats["mcp_analysis"]["cover"] = vr["cover"][1]["analysis"]
         if vr["frames"]:
-            stats["mcp_analysis"]["frames"] = vr["frames"]
+            stats["mcp_analysis"]["frames"] = [
+                {k: frame[k] for k in ("time", "density", "analysis")}
+                for frame in vr["frames"]
+            ]
 
         # 保存
-        with open(stats_path, "w", encoding="utf-8") as f:
-            json.dump(stats, f, ensure_ascii=False, indent=2)
+        atomic_write_json(stats_path, stats)
+        if vr["cover"]:
+            applied_tasks.add(vr["cover"][0])
+        applied_tasks.update(frame["task_id"] for frame in vr["frames"])
 
         # 重新生成报告（需要 title 和 content_prompts）
         title = entry_name.split("_", 1)[1] if "_" in entry_name else entry_name
-        prompts_path = os.path.join(video_dir, "content_prompts.json")
         content_prompts = {}
         if os.path.isfile(prompts_path):
-            try:
-                with open(prompts_path, "r", encoding="utf-8") as f:
-                    content_prompts = json.load(f)
-            except (json.JSONDecodeError, OSError):
-                pass
+            content_prompts = load_json(prompts_path, {}) or {}
 
         try:
             report_path = generate_video_report(stats, video_dir, title, content_prompts)
@@ -175,11 +267,10 @@ def cmd_apply(output_base: str):
 
     # 更新 manifest 状态
     for task in manifest["tasks"]:
-        if task.get("result_path") and os.path.isfile(task["result_path"]):
+        if id(task) in applied_tasks:
             task["status"] = "completed"
     manifest["last_applied"] = datetime.now().isoformat()
-    with open(manifest_path, "w", encoding="utf-8") as f:
-        json.dump(manifest, f, ensure_ascii=False, indent=2)
+    atomic_write_json(manifest_path, manifest)
 
 
 def main():

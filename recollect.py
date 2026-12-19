@@ -5,9 +5,10 @@
 import json
 import os
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 
 from adaptive_retry import create_comment_limiter
+from bili_auth import DEFAULT_SESSDATA_FILE, load_sessdata
 from content_analyzer import fetch_hardware_params
 from danmaku import danmaku_from_dict
 from pipeline import (
@@ -119,12 +120,31 @@ def recollect_comments(output_root: str, maximize: bool = True,
             except Exception:
                 pass
         new_stats = build_statistics(comments, danmaku,
-                                     video_specs=video_specs, owner_mid=owner_mid)
+                                     video_specs=video_specs, owner_mid=owner_mid,
+                                     duration_seconds=stats.get("duration_seconds", 0))
         if comment_stats_info:
+            old_collection = stats.get("collection_metadata", {}) or {}
             new_stats["comment_collection"] = comment_stats_info
+            new_stats["collection_metadata"] = {
+                "schema_version": 1,
+                "collected_at_utc": datetime.now(timezone.utc).isoformat(),
+                "comment_strategy": comment_stats_info.get("strategy", "unknown"),
+                "comment_bounded": comment_stats_info.get("bounded", comment_stats_info.get("strategy") != "full"),
+                "comment_complete": comment_stats_info.get("complete", comment_stats_info.get("strategy") == "full"),
+                "comment_collected": comment_stats_info.get("collected"),
+                "comment_reported_total": comment_stats_info.get("reported_total"),
+                "comment_coverage_ratio": comment_stats_info.get("coverage_ratio"),
+                "comment_max_pages": (comment_stats_info.get("max_pages") or
+                                       comment_stats_info.get("max_pages_per_mode")),
+                "login_cookie_present": bool(load_sessdata(DEFAULT_SESSDATA_FILE, required=False)),
+                "danmaku": old_collection.get("danmaku", {}),
+                "reused_previous_danmaku": True,
+                "failed_operations": old_collection.get("failed_operations", []),
+            }
         # 保留内容分析 / MCP 分析结果等无法从评论弹幕重算的字段
         for key in PRESERVED_KEYS:
-            if key in stats and not (key == "comment_collection" and comment_stats_info):
+            if key in stats and not (key in ("comment_collection", "collection_metadata")
+                                     and comment_stats_info):
                 new_stats[key] = stats[key]
 
         print_report(new_stats, title)

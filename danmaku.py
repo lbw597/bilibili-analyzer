@@ -230,6 +230,7 @@ def fetch_video_danmaku(
     delay: float = 0.6,
     progress_callback=None,
     limiter=None,
+    segment_stats: dict | None = None,
 ) -> list[Danmaku]:
     """采集视频的全部弹幕
 
@@ -239,6 +240,7 @@ def fetch_video_danmaku(
         delay: 段间延迟（秒，默认 0.6；提供 limiter 时忽略）
         progress_callback: 进度回调 (current, total_segments)
         limiter: 可选的 AdaptiveRateLimiter，控制段间延迟并记录成功/失败
+        segment_stats: 可选的字典，写入分段总数、失败分段和采集量
 
     Raises:
         RuntimeError: 所有分段都获取失败（便于调用方加入重试队列）
@@ -249,6 +251,7 @@ def fetch_video_danmaku(
     all_danmaku: list[Danmaku] = []
     errors = 0
     last_error = None
+    failed_segments = []
 
     with make_client() as client:
         for idx in range(1, segment_count + 1):
@@ -263,17 +266,29 @@ def fetch_video_danmaku(
             except Exception as e:
                 errors += 1
                 last_error = e
+                failed_segments.append(idx)
                 if limiter:
                     limiter.record_failure()
             else:
                 if limiter:
                     limiter.record_success()
                 decoded = _decode_segment(raw)
-                if decoded is not None:
+                if decoded is None:
+                    errors += 1
+                    failed_segments.append(idx)
+                else:
                     all_danmaku.extend(ProtobufReader(decoded).parse_danmaku_seg())
 
             if progress_callback:
                 progress_callback(idx, segment_count)
+
+    if segment_stats is not None:
+        segment_stats.update({
+            "segment_count": segment_count,
+            "failed_segments": failed_segments,
+            "failed_count": len(failed_segments),
+            "collected": len(all_danmaku),
+        })
 
     if errors == segment_count:
         raise RuntimeError(f"全部 {segment_count} 个弹幕分段获取失败: {last_error}")

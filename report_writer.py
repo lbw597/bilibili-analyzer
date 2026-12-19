@@ -640,8 +640,8 @@ def write_summary(all_stats: list[dict], output_dir: str,
         (对比结果, 汇总报告路径)
     """
     from stats import build_cross_video_comparison
+    from json_utils import atomic_write_json
     comparison = build_cross_video_comparison(all_stats)
-    with open(os.path.join(output_dir, "summary.json"), "w", encoding="utf-8") as f:
-        json.dump(comparison, f, ensure_ascii=False, indent=2)
+    atomic_write_json(os.path.join(output_dir, "summary.json"), comparison)
     report_path = generate_summary_report(all_stats, output_dir, series_info, comparison)
     return comparison, report_path
