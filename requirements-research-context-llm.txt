@@ -1,0 +1,7 @@
+# Optional Python 3.9 CPU environment for the pinned Qwen 2.5 model revision.
+# Use the same installed versions for both context modes.
+torch==2.0.1
+transformers==4.46.3
+numpy==1.26.4
+safetensors==0.4.5
+lm-format-enforcer==0.10.11

@@ -148,10 +148,35 @@ python llm_sentiment.py --all --full --max-cost 80    # 所有期、全部评论
     python research_cli.py compare-reference research_private/pilot-200/codex-review-not-gold.jsonl --model dictionary --output-dir research_private/pilot-200/dictionary-reference-comparison
     python research_cli.py compare-reference research_private/pilot-200/codex-review-not-gold.jsonl --predictions research_private/pilot-200/context-model-predictions.jsonl --model context-model --output-dir research_private/pilot-200/context-model-reference-comparison
 
-要比较标题语境的作用，用同一批样本分别导出含视频标题和仅评论的配对请求。完整保留评论文本，不发送 API 请求、不下载模型、不花费用；prompt 允许将缺少语境的判断标成 uncertain。收集完模型输出后再用 compare-reference 命令看与当前参考意见的分歧。
+要比较标题语境的作用，用同一批样本分别导出含视频标题和仅评论的配对请求。推理在本机完成，不发送 API 请求或产生按量费用；首次运行会下载固定 revision 的 Qwen2.5-0.5B-Instruct。可使用独立 CPU 环境，或在 RTX 50 系列显卡上用 CUDA 12.8 环境。受约束 JSON Schema 让每个固定大小批次输出完整 JSON 数组；置信度为四档主观把握，不生成理由。它只保证输出字段与类型，不保证判断正确。
 
-    python research_cli.py export-context research_private/pilot-200/codex-review-not-gold.jsonl --context-mode title --output-dir research_private/pilot-200/context-with-title
-    python research_cli.py export-context research_private/pilot-200/codex-review-not-gold.jsonl --context-mode comment --output-dir research_private/pilot-200/context-comment-only
+    python research_cli.py export-context research_private/pilot-200/codex-review-not-gold.jsonl --context-mode title --batch-size 5 --output-dir research_private/pilot-200/context-with-title
+    python research_cli.py export-context research_private/pilot-200/codex-review-not-gold.jsonl --context-mode comment --batch-size 5 --output-dir research_private/pilot-200/context-comment-only
+
+```powershell
+# CPU 环境
+py -3.9 -m venv .venv-context-cpu
+.venv-context-cpu\Scripts\python.exe -m pip install -r requirements-research-context-llm.txt
+```
+
+```powershell
+# 或者改用 RTX 50 系列显卡和 CUDA 12.8 驱动；不要同时创建 CPU 环境
+py -3.9 -m venv .venv-context-cuda
+.venv-context-cuda\Scripts\python.exe -m pip install -r requirements-research-context-llm-cuda.txt
+
+.venv-context-cuda\Scripts\python.exe research_context_llm.py `
+  --title-requests research_private/pilot-200/context-with-title/requests.jsonl `
+  --comment-requests research_private/pilot-200/context-comment-only/requests.jsonl `
+  --output-dir research_private/pilot-200/qwen-context-paired
+
+.venv-context-cuda\Scripts\python.exe research_context_compare.py `
+  --title-predictions research_private/pilot-200/qwen-context-paired/title-predictions.jsonl `
+  --comment-predictions research_private/pilot-200/qwen-context-paired/comment-only-predictions.jsonl `
+  --reference research_private/pilot-200/codex-review-not-gold.jsonl `
+  --output-dir research_private/pilot-200/qwen-context-comparison
+```
+
+`--device auto` 默认优先用 CUDA，没有时使用 CPU。试运行可传 `--max-batches 1`；输出会标记覆盖不完整。两组会在同一个进程、同一固定模型 revision 和同一贪心解码设置下按行配对。比较报告把与一次主观参考意见的一致性标作描述性结果，不当成准确率；逐条差异和生成结果留在忽略目录，不入库。当前 200 条探索性试点中，0.5B 模型未输出任何 neutral 或 uncertain 标签，加入标题只改变 7 条情感判断，且与一次主观情感参考意见的一致率约 20%。这些结果说明此轻量模型适合验证配对流程，不适合直接作为项目的情感结论来源。详细限制见研究计划。
 
 
 ```bash
