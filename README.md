@@ -139,6 +139,25 @@ python llm_sentiment.py --all --full --max-cost 80    # 所有期、全部评论
 - 运行前会打印预计花费，结束时打印实际 token 用量和费用（按 `llm_sentiment.py` 顶部的单价估算，价格变动时改那里）。
 - 标注完成后自动重新生成对应周报。
 
+### 研究分析路线：人工标注与基线评测
+
+研究工具只读取已有运行目录，默认把人工标注清单和评测结果写入被 .gitignore 忽略的 research_private/。先用人工标签评估现有词典法和已缓存的 LLM 标注，再决定是否引入 CEmotion 或训练 CogPEFT-Sarc；模型输出不能代替人工 gold。
+
+```bash
+# 按运行目录和视频分层，稳定抽取最多 200 条试点评论
+python research_cli.py sample bilibili_output/<运行目录>
+    --output research_private --per-video 50 --total 200 --seed 42
+
+# 人工填写 gold_sentiment、sarcasm 等字段后校验
+python research_cli.py validate research_private/annotations.jsonl
+
+# 评估词典法，以及运行目录中已有的 LLM 标签
+python research_cli.py evaluate research_private/annotations.jsonl
+    --run-dir bilibili_output/<运行目录> --bootstrap 500
+```
+
+标注记录包含视频标题上下文、aid/rpid、抽样层、三分类实际情感和反讽字段。训练、验证、测试应按视频 aid 分组，避免同一视频或刷屏模板泄漏。Comment1000 来自微博，且其 1000_for_test.csv 与另外两个文件有重复，不能直接当作独立 B 站测试集；原始数据也不要提交到仓库。完整研究设计见工作区的 bilibili-analyzer-research-plan.md。
+
 ### 离线重建
 
 升级统计算法后，或需要修复旧版本报告的图片链接时：
@@ -201,6 +220,8 @@ python -m pytest
 | `dashboard.py` | 采集进度看板 |
 | `weekly_report.py` / `report_templates/` | 周报网页与总览页（`common.css` / `common.js` 为两者共用的样式和图表） |
 | `llm_sentiment.py` | 大模型情感标注（DeepSeek，可选） |
+| `research_sampling.py` / `research_evaluation.py` | 人工标注清单抽样、schema 校验与基线评测 |
+| `research_cli.py` | 研究抽样、校验和评测的统一命令行入口 |
 | `checkpoint_manager.py` / `adaptive_retry.py` | 断点续传清单、自适应限流与重试队列 |
 | `wbi.py` / `bili_auth.py` / `bili_http.py` | WBI 签名、登录凭证、公共请求配置 |
 

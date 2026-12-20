@@ -5,6 +5,7 @@
 # 输出目录（分析结果，体积大）
 bilibili_output/
 output/
+research_private/
 
 # Python 缓存
 __pycache__/
