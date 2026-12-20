@@ -141,7 +141,18 @@ python llm_sentiment.py --all --full --max-cost 80    # 所有期、全部评论
 
 ### 研究分析路线：人工标注与基线评测
 
-研究工具只读取已有运行目录，默认把人工标注清单和评测结果写入被 .gitignore 忽略的 research_private/。先用人工标签评估现有词典法和已缓存的 LLM 标注，再决定是否引入 CEmotion 或训练 CogPEFT-Sarc；模型输出不能代替人工 gold。
+研究工具读取已有运行目录中的标题与评论，默认把分析放入 .gitignore 忽略的 research_private/。有双人/仲裁标签时可沿用正式金标路径；现实试点只有一次上下文审阅时，也可以运行非金标参考对照。参考意见不是金标，指标不是准确率；评论短、标题不含完整视频和楼层上下文时，可以明确输出 uncertain。
+
+自行判断的参考文件可跑本地词典，也可传入外部模型预测 JSONL/CSV。两者通过 run_id/aid/rpid 严格对齐；参考文件须含 codex_sentiment、codex_sarcasm 与 judgement_source。报告把结果明确标作主观非金标描述，不读取 gold_sentiment 或 sarcasm 作为参考，缺预测和 uncertain 不计为成功命中。输出目录必须不存在，避免覆盖已有分析。
+
+    python research_cli.py compare-reference research_private/pilot-200/codex-review-not-gold.jsonl --model dictionary --output-dir research_private/pilot-200/dictionary-reference-comparison
+    python research_cli.py compare-reference research_private/pilot-200/codex-review-not-gold.jsonl --predictions research_private/pilot-200/context-model-predictions.jsonl --model context-model --output-dir research_private/pilot-200/context-model-reference-comparison
+
+要比较标题语境的作用，用同一批样本分别导出含视频标题和仅评论的配对请求。完整保留评论文本，不发送 API 请求、不下载模型、不花费用；prompt 允许将缺少语境的判断标成 uncertain。收集完模型输出后再用 compare-reference 命令看与当前参考意见的分歧。
+
+    python research_cli.py export-context research_private/pilot-200/codex-review-not-gold.jsonl --context-mode title --output-dir research_private/pilot-200/context-with-title
+    python research_cli.py export-context research_private/pilot-200/codex-review-not-gold.jsonl --context-mode comment --output-dir research_private/pilot-200/context-comment-only
+
 
 ```bash
 # 按运行目录和视频分层，稳定抽取最多 200 条试点评论
@@ -257,6 +268,7 @@ python -m pytest
 | `llm_sentiment.py` | 大模型情感标注（DeepSeek，可选） |
 | `research_sampling.py` / `research_evaluation.py` | 人工标注清单抽样、schema 校验与基线评测 |
 | `research_cli.py` | 研究抽样、校验和评测的统一命令行入口 |
+| research_reference.py | 对主观非金标意见作描述性对照，并导出带或不带标题的上下文请求 |
 | `checkpoint_manager.py` / `adaptive_retry.py` | 断点续传清单、自适应限流与重试队列 |
 | `wbi.py` / `bili_auth.py` / `bili_http.py` | WBI 签名、登录凭证、公共请求配置 |
 

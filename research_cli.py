@@ -119,6 +119,34 @@ def _cmd_finalize(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_compare_reference(args: argparse.Namespace) -> int:
+    from research_reference import compare_reference, write_comparison
+
+    report, records = compare_reference(
+        args.reference, predictions_path=args.predictions, model=args.model,
+        reference_sentiment_field=args.reference_sentiment_field,
+        reference_sarcasm_field=args.reference_sarcasm_field,
+        reference_confidence_field=args.reference_confidence_field,
+        sentiment_field=args.sentiment_field, sarcasm_field=args.sarcasm_field,
+        confidence_threshold=args.confidence_threshold,
+    )
+    output = write_comparison(report, records, args.output_dir)
+    sentiment = report["sentiment"]
+    print(f"主观参考对照已写入 {output}（{sentiment['matched_count']}/{sentiment['n']} 个有标签预测同标签）")
+    print(f"声明：不是金标准确率；预测覆盖 {sentiment['n']}/{sentiment['reference_count']} 条。")
+    return 0
+
+
+def _cmd_export_context(args: argparse.Namespace) -> int:
+    from research_reference import export_context_requests
+
+    output = export_context_requests(args.annotations, args.output_dir,
+                                     context_mode=args.context_mode,
+                                     batch_size=args.batch_size)
+    print(f"已导出 {args.context_mode} 上下文模型输入：{output}；未执行模型推理。")
+    return 0
+
+
 def _cmd_split(args: argparse.Namespace) -> int:
     from research_sampling import read_annotation_records
     from research_split import audit_duplicate_leakage, split_records
@@ -239,6 +267,27 @@ def build_parser() -> argparse.ArgumentParser:
     finalize.add_argument("arbitration", help="agreement 命令生成并已人工补完的仲裁表")
     finalize.add_argument("output", help="新的最终金标 .jsonl 或 .csv 路径；已存在时拒绝覆盖")
     finalize.set_defaults(handler=_cmd_finalize)
+
+    reference = sub.add_parser("compare-reference", help="与明确声明来源的主观意见作描述性对照，不使用金标字段")
+    reference.add_argument("reference", help="含 codex_sentiment/codex_sarcasm/judgement_source 的主观意见 JSONL/CSV")
+    reference.add_argument("--predictions", default=None, help="外部预测 JSONL/CSV；省略时运行本地词典")
+    reference.add_argument("--model", default=None)
+    reference.add_argument("--reference-sentiment-field", default="codex_sentiment")
+    reference.add_argument("--reference-sarcasm-field", default="codex_sarcasm")
+    reference.add_argument("--reference-confidence-field", default="codex_confidence")
+    reference.add_argument("--sentiment-field", default="sentiment_pred")
+    reference.add_argument("--sarcasm-field", default="sarcasm_pred")
+    reference.add_argument("--confidence-threshold", type=float, default=0.5)
+    reference.add_argument("--output-dir", default="research_private/reference-comparison")
+    reference.set_defaults(handler=_cmd_compare_reference)
+
+    context = sub.add_parser("export-context", help="导出带视频标题的模型请求；可在独立环境运行")
+    context.add_argument("annotations", help="含 run_id/aid/rpid/topic/comment 的 JSONL/CSV")
+    context.add_argument("--output-dir", required=True, help="必须是新的输出目录，不会覆盖现有结果")
+    context.add_argument("--context-mode", choices=("title", "comment"), default="title",
+                         help="title 包含视频标题；comment 用于配对消融对照")
+    context.add_argument("--batch-size", type=int, default=20)
+    context.set_defaults(handler=_cmd_export_context)
 
     split = sub.add_parser("split", help="按 aid 分组切分并审计重复文本泄漏")
     split.add_argument("annotations")
