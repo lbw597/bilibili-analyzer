@@ -141,7 +141,7 @@ python llm_sentiment.py --all --full --max-cost 80    # 所有期、全部评论
 
 ### 研究分析路线：人工标注与基线评测
 
-研究工具读取已有运行目录中的标题与评论，默认把分析放入 .gitignore 忽略的 research_private/。有双人/仲裁标签时可沿用正式金标路径；现实试点只有一次上下文审阅时，也可以运行非金标参考对照。参考意见不是金标，指标不是准确率；评论短、标题不含完整视频和楼层上下文时，可以明确输出 uncertain。
+研究工具读取已有运行目录中的标题与评论，默认把分析放入 .gitignore 忽略的 research_private/。有双人/仲裁标签时可沿用正式金标路径；现实试点只有一次上下文审阅时，也可以运行非金标参考对照。参考意见不是金标，指标不是准确率；评论短、标题不含完整视频和楼层上下文时，可以明确输出 uncertain。CEmotion 使用独立环境，其兼容版本和 ModelScope 缺失的导入依赖固定在专用 requirements 文件中。
 
 自行判断的参考文件可跑本地词典，也可传入外部模型预测 JSONL/CSV。两者通过 run_id/aid/rpid 严格对齐；参考文件须含 codex_sentiment、codex_sarcasm 与 judgement_source。报告把结果明确标作主观非金标描述，不读取 gold_sentiment 或 sarcasm 作为参考，缺预测和 uncertain 不计为成功命中。输出目录必须不存在，避免覆盖已有分析。
 

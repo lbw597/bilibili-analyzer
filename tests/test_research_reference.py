@@ -64,6 +64,21 @@ def test_comparison_honours_missing_predictions_and_never_falls_back_to_gold(tmp
     assert rows[1]["sentiment_pred"] is None
 
 
+def test_binary_reference_subset_excludes_absent_neutral_class_from_macro_f1(tmp_path):
+    source = _jsonl(tmp_path / "reference.jsonl", [
+        _row(1, sentiment="positive"), _row(2, sentiment="negative"),
+    ])
+    predictions = _jsonl(tmp_path / "predictions.jsonl", [
+        {"run_id": "run-1", "aid": 1, "rpid": 101, "sentiment_pred": "positive"},
+        {"run_id": "run-1", "aid": 2, "rpid": 102, "sentiment_pred": "negative"},
+    ])
+
+    report, _ = reference.compare_reference(source, predictions_path=predictions)
+
+    assert report["sentiment"]["labels"] == ["positive", "negative"]
+    assert report["sentiment"]["descriptive_macro_f1"] == 1
+
+
 @pytest.mark.parametrize("mutate,match", [
     (lambda row: row.update(topic=7), "topic 必须"),
     (lambda row: row.update(rpid="NaN"), "rpid 必须"),

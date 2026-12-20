@@ -1,3 +1,12 @@
-# PyPI Cemotion 2.2.3 currently declares Python >=3.7,<3.11.
-# It pulls PyTorch/model dependencies and downloads weights only when inference starts.
+# Python 3.9 is the tested isolated runtime. CEmotion imports all of these at startup.
+# Pin NumPy 1.x with PyTorch 2.0 and Transformers 4.35; newer Transformers needs PyTorch >=2.1.
 Cemotion==2.2.3
+torch==2.0.1
+transformers==4.35.2
+numpy==1.26.4
+
+# ModelScope 1.37 imports these optional packages unconditionally on the CEmotion path.
+modelscope==1.37.1
+datasets==4.5.0
+Pillow==11.3.0
+addict==2.4.0

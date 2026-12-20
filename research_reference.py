@@ -114,10 +114,16 @@ def _confidence(value: Any) -> float | None:
 
 def _summary(rows: Sequence[Mapping[str, Any]], *, reference: str = "reference_sentiment",
              predicted: str = "sentiment_pred", labels: Sequence[str] = SENTIMENT_LABELS) -> dict:
-    paired = [r for r in rows if r.get(reference) in labels and r.get(predicted) in labels]
-    known_reference = sum(r.get(reference) in labels for r in rows)
+    active_labels = tuple(label for label in labels
+                          if any(r.get(reference) == label or r.get(predicted) == label
+                                 for r in rows))
+    paired = [r for r in rows if r.get(reference) in active_labels
+              and r.get(predicted) in active_labels]
+    known_reference = sum(r.get(reference) in active_labels for r in rows)
     metrics = classification_metrics([r[reference] for r in paired],
-                                     [r[predicted] for r in paired], labels)
+                                     [r[predicted] for r in paired],
+                                     active_labels or tuple(labels))
+    metrics["labels"] = list(active_labels)
     metrics["agreement_rate"] = metrics.pop("accuracy") if paired else None
     metrics["descriptive_macro_f1"] = metrics.pop("macro_f1") if paired else None
     metrics["per_class_against_reference"] = metrics.pop("per_class")
