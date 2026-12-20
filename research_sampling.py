@@ -6,6 +6,7 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -39,6 +40,10 @@ _VIDEO_DIR_RE = re.compile(r"^(?P<aid>[0-9]+)_(?P<title>.*)$")
 
 class AnnotationSchemaError(ValueError):
     """One or more annotation records violate the local schema."""
+
+
+class SamplingInputError(ValueError):
+    """A requested run directory does not contain readable comments."""
 
 
 def _load_json(path: Path, default: Any) -> Any:
@@ -87,16 +92,28 @@ def _video_dirs(run_dir: Path) -> Iterator[tuple[int, Path, str]]:
 def load_comment_records(run_dirs: str | os.PathLike[str] | Iterable[str | os.PathLike[str]]) -> list[dict[str, Any]]:
     """Read valid comments and video titles from one or more local run dirs."""
     paths = [Path(run_dirs)] if isinstance(run_dirs, (str, os.PathLike)) else [Path(p) for p in run_dirs]
+    if not paths:
+        raise SamplingInputError("no run directories were provided")
     records: list[dict[str, Any]] = []
     for run_path in paths:
+        if not run_path.is_dir():
+            raise SamplingInputError(f"run directory does not exist or is not a directory: {run_path}")
         run_id = run_path.name
+        run_record_start = len(records)
         for aid, video_dir, dir_title in _video_dirs(run_path):
             stats = _load_json(video_dir / "stats.json", {})
             info = stats.get("video_info", {}) if isinstance(stats, dict) else {}
             topic = str((info or {}).get("title") or dir_title or "")
-            rows = _load_json(video_dir / "comments.json", [])
+            comments_path = video_dir / "comments.json"
+            try:
+                with comments_path.open("r", encoding="utf-8") as handle:
+                    rows = json.load(handle)
+            except (json.JSONDecodeError, UnicodeError) as exc:
+                raise SamplingInputError(f"invalid comments JSON in {comments_path}: {exc}") from exc
+            except OSError as exc:
+                raise SamplingInputError(f"cannot read comments file {comments_path}: {exc}") from exc
             if not isinstance(rows, list):
-                continue
+                raise SamplingInputError(f"comments JSON must be a list: {comments_path}")
             stratum = f"{run_id}:{aid}"
             for index, row in enumerate(rows):
                 if not isinstance(row, dict):
@@ -112,6 +129,8 @@ def load_comment_records(run_dirs: str | os.PathLike[str] | Iterable[str | os.Pa
                     "rcount": _coerce_int(row.get("rcount")),
                     "ctime": row.get("ctime") or "", "source_index": index,
                 })
+        if len(records) == run_record_start:
+            raise SamplingInputError(f"no valid comments found in run directory: {run_path}")
     return records
 
 
@@ -198,6 +217,9 @@ def validate_annotation_record(record: Any) -> list[str]:
     for field in ("run_id", "rpid", "topic", "comment", "sampling_stratum", "annotation_status"):
         if field in record and not isinstance(record[field], str):
             errors.append(f"{field} must be a string")
+    for field in ("run_id", "rpid", "sampling_stratum"):
+        if field in record and isinstance(record[field], str) and not record[field].strip():
+            errors.append(f"{field} must not be empty")
     if "aid" in record and (isinstance(record["aid"], bool) or not isinstance(record["aid"], int) or record["aid"] <= 0):
         errors.append("aid must be a positive integer")
     if record.get("annotation_status") not in ANNOTATION_STATUSES:
@@ -208,6 +230,23 @@ def validate_annotation_record(record: Any) -> list[str]:
     for field, allowed in choices:
         if record.get(field, "") not in allowed:
             errors.append(f"{field} is invalid")
+    if record.get("annotation_status") in {"annotated", "adjudicated"}:
+        for field in ("gold_sentiment", "sarcasm"):
+            value = record.get(field, "")
+            if value is None or (isinstance(value, str) and not value.strip()):
+                errors.append(f"{field} is required when annotation_status is {record['annotation_status']}")
+    confidence = record.get("confidence", "")
+    if confidence is not None and not (isinstance(confidence, str) and not confidence.strip()):
+        if isinstance(confidence, bool):
+            errors.append("confidence must be a finite number between 0 and 1")
+        else:
+            try:
+                confidence_value = float(confidence)
+            except (TypeError, ValueError):
+                errors.append("confidence must be a finite number between 0 and 1")
+            else:
+                if not math.isfinite(confidence_value) or not 0 <= confidence_value <= 1:
+                    errors.append("confidence must be a finite number between 0 and 1")
     if not str(record.get("comment", "")).strip():
         errors.append("comment must not be empty")
     return errors
@@ -215,15 +254,27 @@ def validate_annotation_record(record: Any) -> list[str]:
 
 def validate_annotation_records(records: Iterable[dict[str, Any]]) -> None:
     errors = []
+    seen: dict[tuple[str, int, str], int] = {}
     for index, record in enumerate(records, 1):
-        errors.extend(f"row {index}: {message}" for message in validate_annotation_record(record))
+        row_errors = validate_annotation_record(record)
+        errors.extend(f"row {index}: {message}" for message in row_errors)
+        if not isinstance(record, dict):
+            continue
+        run_id, aid, rpid = record.get("run_id"), record.get("aid"), record.get("rpid")
+        if (isinstance(run_id, str) and run_id.strip() and isinstance(aid, int)
+                and not isinstance(aid, bool) and aid > 0 and isinstance(rpid, str) and rpid.strip()):
+            key = (run_id.strip(), aid, rpid.strip())
+            if key in seen:
+                errors.append(f"row {index}: duplicate run_id/aid/rpid (first seen at row {seen[key]})")
+            else:
+                seen[key] = index
     if errors:
         raise AnnotationSchemaError("; ".join(errors))
 
 
-def read_annotation_jsonl(path: str | os.PathLike[str]) -> list[dict[str, Any]]:
+def _read_annotation_jsonl(path: Path) -> list[dict[str, Any]]:
     records = []
-    with Path(path).open("r", encoding="utf-8") as handle:
+    with path.open("r", encoding="utf-8") as handle:
         for line_number, line in enumerate(handle, 1):
             if not line.strip():
                 continue
@@ -231,6 +282,37 @@ def read_annotation_jsonl(path: str | os.PathLike[str]) -> list[dict[str, Any]]:
                 records.append(json.loads(line))
             except json.JSONDecodeError as exc:
                 raise AnnotationSchemaError(f"line {line_number}: invalid JSON: {exc}") from exc
+    return records
+
+
+def read_annotation_records(path: str | os.PathLike[str]) -> list[dict[str, Any]]:
+    """Read and validate a UTF-8 CSV or JSONL annotation file."""
+    source = Path(path)
+    suffix = source.suffix.casefold()
+    if suffix == ".jsonl":
+        records = _read_annotation_jsonl(source)
+    elif suffix == ".csv":
+        try:
+            with source.open("r", encoding="utf-8-sig", newline="") as handle:
+                records = list(csv.DictReader(handle))
+        except (OSError, csv.Error) as exc:
+            raise AnnotationSchemaError(f"cannot read annotation CSV {source}: {exc}") from exc
+        for index, record in enumerate(records, 1):
+            raw_aid = record.get("aid")
+            try:
+                record["aid"] = int(raw_aid)
+            except (TypeError, ValueError) as exc:
+                raise AnnotationSchemaError(f"row {index}: aid must be a positive integer") from exc
+    else:
+        raise AnnotationSchemaError(f"annotation file must have .csv or .jsonl extension: {source}")
+    validate_annotation_records(records)
+    return records
+
+
+def read_annotation_jsonl(path: str | os.PathLike[str]) -> list[dict[str, Any]]:
+    """Read JSONL annotation records (compatibility API)."""
+    source = Path(path)
+    records = _read_annotation_jsonl(source)
     validate_annotation_records(records)
     return records
 
@@ -255,6 +337,10 @@ def write_annotation_files(records: Sequence[dict[str, Any]], output_dir: str | 
     validate_annotation_records(records)
     directory = Path(output_dir)
     jsonl_path, csv_path = directory / "annotation.jsonl", directory / "annotation.csv"
+    existing = [path for path in (jsonl_path, csv_path) if path.exists()]
+    if existing:
+        names = ", ".join(str(path) for path in existing)
+        raise FileExistsError(f"annotation output already exists ({names}); choose a new output directory")
     _atomic_text(jsonl_path, lambda handle: [handle.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n") for row in records])
     def write_csv(handle):
         writer = csv.DictWriter(handle, fieldnames=list(ANNOTATION_FIELDS), extrasaction="ignore")
@@ -268,6 +354,12 @@ def create_annotation_manifest(run_dirs: str | os.PathLike[str] | Iterable[str |
                                output_dir: str | os.PathLike[str] = "research_private", *,
                                per_video: int | None = 50, total: int | None = None,
                                seed: str = "research-v1", deduplicate: bool = True):
+    directory = Path(output_dir)
+    existing = [directory / name for name in ("annotation.jsonl", "annotation.csv")
+                if (directory / name).exists()]
+    if existing:
+        names = ", ".join(str(path) for path in existing)
+        raise FileExistsError(f"annotation output already exists ({names}); choose a new output directory")
     records = sample_records(load_comment_records(run_dirs), per_video=per_video, total=total,
                              seed=seed, deduplicate=deduplicate)
     return records, write_annotation_files(records, output_dir)

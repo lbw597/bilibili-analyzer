@@ -183,6 +183,23 @@ def _find_video_dir(run_dir: str, aid: int) -> str | None:
     return None
 
 
+def _load_video_topic(video_dir: str) -> str:
+    """标题采用与抽样工具相同的 stats.video_info.title / 目录名顺序。"""
+    fallback = os.path.basename(video_dir).partition("_")[2]
+    stats_path = os.path.join(video_dir, "stats.json")
+    if not os.path.isfile(stats_path):
+        return fallback
+    try:
+        with open(stats_path, "r", encoding="utf-8") as handle:
+            stats = json.load(handle)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise EvaluationError(f"无法读取来源标题 {stats_path}: {exc}") from exc
+    info = stats.get("video_info") if isinstance(stats, Mapping) else None
+    if isinstance(info, Mapping):
+        return _text(info.get("title")) or fallback
+    return fallback
+
+
 def _load_llm_labels(video_dir: str | None, model: str) -> dict[str, str]:
     if not video_dir:
         return {}
@@ -194,14 +211,16 @@ def _load_llm_labels(video_dir: str | None, model: str) -> dict[str, str]:
 
 
 def _llm_sentiment(label: Any) -> str | None:
-    if not isinstance(label, str) or len(label) < 2:
+    if not isinstance(label, str) or len(label) != 2:
         return None
     try:
-        from llm_sentiment import decode
-        sentiment, _ = decode(label)
+        from llm_sentiment import CATEGORIES, SENTIMENT_CODES
     except (ImportError, TypeError, ValueError):
         return None
-    return sentiment if sentiment in SENTIMENT_LABELS else None
+    # decode() 会把非法情感代码默认成 neutral，不适用于严格的研究评测。
+    if label[0] not in SENTIMENT_CODES or label[1] not in CATEGORIES:
+        return None
+    return SENTIMENT_CODES[label[0]]
 
 
 def align_baselines(annotations: Sequence[Mapping[str, Any]], run_dir: str | Sequence[str],
@@ -211,6 +230,7 @@ def align_baselines(annotations: Sequence[Mapping[str, Any]], run_dir: str | Seq
     run_by_id = {os.path.basename(os.path.normpath(path)): path for path in run_paths}
     source = _load_run_comments_multi(run_paths)
     llm_by_video: dict[str, dict[str, str]] = {}
+    topics_by_video: dict[str, str] = {}
     aligned: list[dict[str, Any]] = []
     coverage: dict[str, Any] = {"annotations": len(annotations), "source_found": 0,
                                 "dictionary_predicted": 0, "llm_predicted": 0,
@@ -220,15 +240,21 @@ def align_baselines(annotations: Sequence[Mapping[str, Any]], run_dir: str | Seq
         key = (run_id, int(annotation["aid"]), int(annotation["rpid"]))
         raw = source.get(key)
         source_found = raw is not None
+        source_run_dir = run_by_id.get(run_id)
+        video_dir = _find_video_dir(source_run_dir, key[1]) if source_run_dir else None
+        video_key = video_dir or ""
         if source_found:
+            if _text(annotation.get("comment")) != _text(raw.get("content")):
+                raise EvaluationError(f"标注 comment 与来源评论不一致: run_id={run_id}, aid={key[1]}, rpid={key[2]}")
+            if video_dir and video_key not in topics_by_video:
+                topics_by_video[video_key] = _load_video_topic(video_dir)
+            if _text(annotation.get("topic")) != topics_by_video.get(video_key, ""):
+                raise EvaluationError(f"标注 topic 与来源标题不一致: run_id={run_id}, aid={key[1]}, rpid={key[2]}")
             coverage["source_found"] += 1
         text = _text(raw.get("content")) if raw else ""
         dictionary_prediction = analyze_sentiment(text) if text else None
         if dictionary_prediction:
             coverage["dictionary_predicted"] += 1
-        source_run_dir = run_by_id.get(run_id)
-        video_dir = _find_video_dir(source_run_dir, key[1]) if source_run_dir else None
-        video_key = video_dir or ""
         if video_key not in llm_by_video:
             llm_by_video[video_key] = _load_llm_labels(video_dir, llm_model)
         llm_prediction = _llm_sentiment(llm_by_video[video_key].get(str(key[2])))
@@ -304,19 +330,32 @@ def binary_metrics(y_true: Sequence[str], y_pred: Sequence[str], *, positive: st
 
 
 def average_precision(y_true: Sequence[str], scores: Sequence[float], *, positive: str = "yes") -> float:
-    """不依赖 sklearn 的二分类 PR-AUC（average precision）。"""
+    """按分数阈值分组的 average precision；相同分数不依赖输入顺序。"""
     if len(y_true) != len(scores):
         raise EvaluationError("PR-AUC 输入长度不一致")
+    if positive not in ("yes", "no") or any(value not in ("yes", "no") for value in y_true):
+        raise EvaluationError("PR-AUC 标签只能是 no/yes")
+    try:
+        numeric_scores = [float(value) for value in scores]
+    except (TypeError, ValueError) as exc:
+        raise EvaluationError("PR-AUC 分数必须是有限数字") from exc
+    if not all(math.isfinite(value) for value in numeric_scores):
+        raise EvaluationError("PR-AUC 分数必须是有限数字")
     positives = sum(value == positive for value in y_true)
     if not positives:
         return 0.0
-    order = sorted(range(len(scores)), key=lambda i: (-float(scores[i]), i))
+    thresholds: dict[float, list[str]] = defaultdict(list)
+    for truth, score in zip(y_true, numeric_scores):
+        thresholds[score].append(truth)
     hits = 0
+    predicted = 0
     total = 0.0
-    for rank, index in enumerate(order, 1):
-        if y_true[index] == positive:
-            hits += 1
-            total += hits / rank
+    for score in sorted(thresholds, reverse=True):
+        labels = thresholds[score]
+        new_hits = sum(label == positive for label in labels)
+        hits += new_hits
+        predicted += len(labels)
+        total += new_hits * hits / predicted
     return total / positives
 
 

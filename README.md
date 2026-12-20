@@ -145,18 +145,47 @@ python llm_sentiment.py --all --full --max-cost 80    # 所有期、全部评论
 
 ```bash
 # 按运行目录和视频分层，稳定抽取最多 200 条试点评论
-python research_cli.py sample bilibili_output/<运行目录>
-    --output research_private --per-video 50 --total 200 --seed 42
+python research_cli.py sample bilibili_output/<运行目录> --output research_private --per-video 50 --total 200 --seed 42
 
 # 人工填写 gold_sentiment、sarcasm 等字段后校验
-python research_cli.py validate research_private/annotations.jsonl
+python research_cli.py validate research_private/annotation.jsonl
 
 # 评估词典法，以及运行目录中已有的 LLM 标签
-python research_cli.py evaluate research_private/annotations.jsonl
-    --run-dir bilibili_output/<运行目录> --bootstrap 500
+python research_cli.py evaluate research_private/annotation.jsonl --run-dir bilibili_output/<运行目录> --bootstrap 500
 ```
 
-标注记录包含视频标题上下文、aid/rpid、抽样层、三分类实际情感和反讽字段。训练、验证、测试应按视频 aid 分组，避免同一视频或刷屏模板泄漏。Comment1000 来自微博，且其 1000_for_test.csv 与另外两个文件有重复，不能直接当作独立 B 站测试集；原始数据也不要提交到仓库。完整研究设计见工作区的 bilibili-analyzer-research-plan.md。
+标注记录包含视频标题上下文、aid/rpid、抽样层、三分类实际情感和反讽字段。训练、验证、测试应按视频 aid 分组，避免同一视频或刷屏模板泄漏。Comment1000 来自微博，且其 1000_for_test.csv 与另外两个文件有重复，不能直接当作独立 B 站测试集；原始数据也不要提交到仓库。完整研究设计见 [bilibili-analyzer-research-plan.md](bilibili-analyzer-research-plan.md)；标注规范见 [research-annotation-guide.md](research-annotation-guide.md)。
+
+双人独立标注完成后，可计算每个字段的 Cohen's kappa，并生成待仲裁表。`uncertain` 默认作为显式标签参与主结果；若要做敏感性分析，可在 Python API 中传入 `ignore_values=("", "uncertain")`。
+
+```bash
+python research_cli.py agreement research_private/rater-a.csv research_private/rater-b.csv --output-dir research_private/agreement
+```
+
+正式建模前按 aid 跨运行全局分组切分。重复文本簇只要跨集合就会写入审计报告，并让命令以非零状态结束，需检查后再做模型评测。少于三个视频时需显式允许空集合。
+
+```bash
+python research_cli.py split research_private/annotation.jsonl --output-dir research_private/splits --seed 42
+python research_cli.py split research_private/annotation.jsonl --output-dir research_private/small-splits --allow-empty
+```
+
+外部模型（如独立环境中的 CEmotion 或 CogPEFT-Sarc）可导出包含 `run_id/aid/rpid/sentiment_pred` 的 JSONL/CSV，再和金标按键严格对齐后评估。带反讽标签的模型还可提供 `sarcasm_pred`（yes/no）和连续 `sarcasm_score`。
+
+```bash
+python research_cli.py evaluate-predictions research_private/test.jsonl research_private/model-predictions.jsonl --model cogpeft-sarc --sentiment-field sentiment_pred --bootstrap 1000 --output research_private/cogpeft-test.json
+```
+
+CEmotion 是可选的独立情感基线，不是反讽检测器。上游 2.2.3 限定 Python 3.7–3.10 且依赖较重；不要装进项目主环境。固定阈值模式只输出正/负两类并明确标记“无中性”。如需三分类，在独立的 `split=validation` 文件上拟合两条阈值，再把阈值应用到单独的推理文件；工具会拒绝 aid 或归一化评论文本重合。
+
+```powershell
+py -3.9 -m venv .venv-cemotion
+.venv-cemotion\Scripts\python.exe -m pip install -r requirements-research-cemotion.txt
+.venv-cemotion\Scripts\python.exe research_cemotion.py research_private/test.jsonl --output research_private/cemotion-test-predictions.jsonl
+.venv-cemotion\Scripts\python.exe research_cemotion.py research_private/test.jsonl --calibration research_private/validation.jsonl --calibration-output research_private/cemotion-thresholds.json --output research_private/cemotion-test-calibrated.jsonl
+python research_cli.py evaluate-predictions research_private/test.jsonl research_private/cemotion-test-calibrated.jsonl --model cemotion-calibrated --output research_private/cemotion-test-metrics.json
+```
+
+若使用已校准阈值，请传 `--thresholds research_private/cemotion-thresholds.json`，推理输入不能包含 validation 行。每种模式会旁写 JSON 元数据，记录模型版本、任务能力和阈值来源。CEmotion 分数不能用于 sarcasm 或 PR-AUC。
 
 ### 离线重建
 

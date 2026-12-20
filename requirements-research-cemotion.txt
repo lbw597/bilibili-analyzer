@@ -1,0 +1,3 @@
+# PyPI Cemotion 2.2.3 currently declares Python >=3.7,<3.11.
+# It pulls PyTorch/model dependencies and downloads weights only when inference starts.
+Cemotion==2.2.3
