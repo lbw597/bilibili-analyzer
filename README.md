@@ -162,6 +162,12 @@ python research_cli.py evaluate research_private/annotation.jsonl --run-dir bili
 python research_cli.py agreement research_private/rater-a.csv research_private/rater-b.csv --output-dir research_private/agreement
 ```
 
+仲裁表中一致的字段会预填 `adjudicated_*`；请在 Excel/CSV 编辑器里补齐仍为空的争议或未决标签，然后从原始清单和已审核仲裁 CSV 生成最终金标。定稿器会检查键、原文上下文和全部标签；缺项时不写输出，已有输出也不会覆盖。
+
+```bash
+python research_cli.py finalize research_private/annotation.jsonl research_private/agreement/arbitration.csv research_private/gold.jsonl
+```
+
 正式建模前按 aid 跨运行全局分组切分。重复文本簇只要跨集合就会写入审计报告，并让命令以非零状态结束，需检查后再做模型评测。少于三个视频时需显式允许空集合。
 
 ```bash

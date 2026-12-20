@@ -1,6 +1,7 @@
 import json
 
 import research_cli
+from research_agreement import write_arbitration_table
 
 
 def _annotation(run_id, aid, rpid, sentiment, sarcasm="no"):
@@ -114,3 +115,28 @@ def test_evaluate_predictions_aligns_by_triple_key_and_uses_gold(tmp_path, capsy
     assert report["aligned"] == 3
     assert report["sentiment"]["macro_f1"] == 1
     assert "sentiment macro_f1=1.0" in capsys.readouterr().out
+
+
+def test_finalize_command_writes_validated_gold_from_review_table(tmp_path, capsys):
+    source = _annotation("run1", 10, 20, "")
+    source["annotation_status"] = "pending"
+    annotation_path = _write_jsonl(tmp_path / "annotations.jsonl", [source])
+    arbitration_row = {
+        **source,
+        "adjudicated_gold_sentiment": "negative",
+        "adjudicated_sarcasm": "yes",
+        "adjudicated_literal_polarity": "positive",
+        "adjudicated_intended_polarity": "negative",
+        "adjudicated_sarcasm_type": "mock_praise",
+        "adjudicated_contrast_strength": "strong",
+    }
+    arbitration_path, _ = write_arbitration_table([arbitration_row], tmp_path / "review")
+    output = tmp_path / "gold.jsonl"
+
+    assert research_cli.main(["finalize", str(annotation_path), str(arbitration_path),
+                              str(output)]) == 0
+
+    result = json.loads(output.read_text(encoding="utf-8").strip())
+    assert result["gold_sentiment"] == "negative"
+    assert result["annotation_status"] == "adjudicated"
+    assert "纳入 1 条" in capsys.readouterr().out

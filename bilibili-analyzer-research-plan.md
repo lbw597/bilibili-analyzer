@@ -54,8 +54,8 @@ gold_sentiment 为 positive / neutral / negative，标注评论者表达的实�
 
 ## 2026-12-20 实施状态
 
-研究分支已实现抽样与标注 schema、评论来源对齐、词典/缓存 LLM 评测、按 aid 跨运行切分、重复文本泄漏审计、双标 Cohen's kappa 与仲裁导出、外部模型评测 CLI，以及 CEmotion 独立适配器。没有修改原周报统计路径。CEmotion 依赖单独锁在 `requirements-research-cemotion.txt`，因为其 PyPI 2.2.3 要求 Python <3.11；主项目环境不安装该依赖。
+研究分支已实现抽样与标注 schema、评论来源对齐、词典/缓存 LLM 评测、按 aid 跨运行切分、重复文本泄漏审计、双标 Cohen's kappa、仲裁导出及将仲裁结果合并为最终金标的 `finalize` 命令、外部模型评测 CLI，以及 CEmotion 独立适配器。没有修改原周报统计路径。CEmotion 依赖单独锁在 `requirements-research-cemotion.txt`，因为其 PyPI 2.2.3 要求 Python <3.11；主项目环境不安装该依赖。
 
-可复现的主要入口见项目 README：`research_cli.py sample/validate/agreement/split/evaluate/evaluate-predictions`。CEmotion 支持无校准二分类（明确无中性）和只用 validation 拟合三分类阈值；校准集与推理集不能共享 aid 或归一化评论文本。反讽模型的外部预测接口已预留，但目前没有 CogPEFT 权重、金标或真实语料成绩。
+可复现的主要入口见项目 README：`research_cli.py sample/validate/agreement/finalize/split/evaluate/evaluate-predictions`。CEmotion 支持无校准二分类（明确无中性）和只用 validation 拟合三分类阈值；校准集与推理集不能共享 aid 或归一化评论文本。反讽模型的外部预测接口已预留，但目前没有 CogPEFT 权重、金标或真实语料成绩。
 
-本地工作区未发现真实 `bilibili_output` 数据；因此尚未生成真实标注清单、开展 200 条双标试点、下载 CEmotion 权重、计算 B 站指标或启动 Qwen 微调。当前可验证结果是代码与 fake backend/fixture 测试，不能据此宣称任何候选模型在 B 站上表现更好。开始经验评测需要把现有采集运行目录放入项目可读位置，再按 README 生成清单并完成双人标注。
+已通过 B 站公开接口从最近四期「每周必看」各随机抽取 10 个视频，匿名采到 235 条首屏评论，并生成 200 条待标注清单，schema 校验通过。视频在编辑精选榜单内抽样；评论只含最新评论和最热首屏，不能代表全站视频或随机评论。当前还没有人工金标，因此双标一致性、词典/CEmotion 对金标评测、模型成绩比较和 Qwen 微调尚未执行。不能据此宣称任何候选模型在 B 站上表现更好。

@@ -111,6 +111,14 @@ def _cmd_agreement(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_finalize(args: argparse.Namespace) -> int:
+    from research_finalize import finalize_annotations
+
+    output, included = finalize_annotations(args.annotations, args.arbitration, args.output)
+    print(f"金标已定稿: {output}（纳入 {included} 条；excluded 记录保留在文件中）")
+    return 0
+
+
 def _cmd_split(args: argparse.Namespace) -> int:
     from research_sampling import read_annotation_records
     from research_split import audit_duplicate_leakage, split_records
@@ -225,6 +233,12 @@ def build_parser() -> argparse.ArgumentParser:
     agreement.add_argument("--output-dir", default="research_private/agreement")
     agreement.add_argument("--basename", default="arbitration")
     agreement.set_defaults(handler=_cmd_agreement)
+
+    finalize = sub.add_parser("finalize", help="把已裁决仲裁表合并为最终金标")
+    finalize.add_argument("annotations", help="原始标注清单 JSONL/CSV")
+    finalize.add_argument("arbitration", help="agreement 命令生成并已人工补完的仲裁表")
+    finalize.add_argument("output", help="新的最终金标 .jsonl 或 .csv 路径；已存在时拒绝覆盖")
+    finalize.set_defaults(handler=_cmd_finalize)
 
     split = sub.add_parser("split", help="按 aid 分组切分并审计重复文本泄漏")
     split.add_argument("annotations")
