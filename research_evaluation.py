@@ -131,29 +131,49 @@ def _video_dirs(run_dir: str) -> list[tuple[int, str, str]]:
     return result
 
 
-def load_run_comments(run_dir: str) -> dict[tuple[int, int], dict[str, Any]]:
-    """读取运行目录下的 comments.json，并按 aid/rpid 建索引。"""
-    index: dict[tuple[int, int], dict[str, Any]] = {}
-    for aid, entry, _ in _video_dirs(run_dir):
-        path = os.path.join(run_dir, entry, "comments.json")
-        if not os.path.isfile(path):
-            continue
-        try:
-            with open(path, "r", encoding="utf-8") as handle:
-                comments = json.load(handle)
-        except (OSError, json.JSONDecodeError) as exc:
-            raise EvaluationError(f"无法读取 {path}: {exc}") from exc
-        if not isinstance(comments, list):
-            raise EvaluationError(f"{path} 必须是 JSON 数组")
-        for comment in comments:
-            if not isinstance(comment, Mapping) or comment.get("rpid") is None:
+def _run_paths(run_dirs: str | Sequence[str]) -> list[str]:
+    paths = [run_dirs] if isinstance(run_dirs, (str, os.PathLike)) else list(run_dirs)
+    result = [os.path.abspath(os.fspath(path)) for path in paths]
+    if not result:
+        raise EvaluationError("至少需要一个运行目录")
+    run_ids = [os.path.basename(os.path.normpath(path)) for path in result]
+    if len(run_ids) != len(set(run_ids)):
+        raise EvaluationError("运行目录名必须唯一，才能按 run_id 对齐标注")
+    return result
+
+
+def _load_run_comments_multi(run_dirs: str | Sequence[str]) -> dict[tuple[str, int, int], dict[str, Any]]:
+    """读取一个或多个运行目录，按 run_id/aid/rpid 建索引。"""
+    index: dict[tuple[str, int, int], dict[str, Any]] = {}
+    for run_dir in _run_paths(run_dirs):
+        run_id = os.path.basename(os.path.normpath(run_dir))
+        for aid, entry, _ in _video_dirs(run_dir):
+            path = os.path.join(run_dir, entry, "comments.json")
+            if not os.path.isfile(path):
                 continue
             try:
-                rpid = int(comment["rpid"])
-            except (TypeError, ValueError):
-                continue
-            index.setdefault((aid, rpid), dict(comment))
+                with open(path, "r", encoding="utf-8") as handle:
+                    comments = json.load(handle)
+            except (OSError, json.JSONDecodeError) as exc:
+                raise EvaluationError(f"无法读取 {path}: {exc}") from exc
+            if not isinstance(comments, list):
+                raise EvaluationError(f"{path} 必须是 JSON 数组")
+            for comment in comments:
+                if not isinstance(comment, Mapping) or comment.get("rpid") is None:
+                    continue
+                try:
+                    rpid = int(comment["rpid"])
+                except (TypeError, ValueError):
+                    continue
+                index.setdefault((run_id, aid, rpid), dict(comment))
     return index
+
+
+def load_run_comments(run_dir: str) -> dict[tuple[int, int], dict[str, Any]]:
+    """读取一个运行目录下的 comments.json，并按 aid/rpid 建索引。"""
+    run_id = os.path.basename(os.path.normpath(os.path.abspath(run_dir)))
+    return {(aid, rpid): comment for (source_run, aid, rpid), comment
+            in _load_run_comments_multi(run_dir).items() if source_run == run_id}
 
 
 def _find_video_dir(run_dir: str, aid: int) -> str | None:
@@ -184,17 +204,20 @@ def _llm_sentiment(label: Any) -> str | None:
     return sentiment if sentiment in SENTIMENT_LABELS else None
 
 
-def align_baselines(annotations: Sequence[Mapping[str, Any]], run_dir: str,
+def align_baselines(annotations: Sequence[Mapping[str, Any]], run_dir: str | Sequence[str],
                     *, llm_model: str = "deepseek-chat") -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """把标注与原始评论、词典预测和缓存 LLM 预测按 aid/rpid 对齐。"""
-    source = load_run_comments(run_dir)
+    """把标注与一个或多个运行目录的评论、词典和缓存 LLM 结果对齐。"""
+    run_paths = _run_paths(run_dir)
+    run_by_id = {os.path.basename(os.path.normpath(path)): path for path in run_paths}
+    source = _load_run_comments_multi(run_paths)
     llm_by_video: dict[str, dict[str, str]] = {}
     aligned: list[dict[str, Any]] = []
     coverage: dict[str, Any] = {"annotations": len(annotations), "source_found": 0,
                                 "dictionary_predicted": 0, "llm_predicted": 0,
                                 "llm_model": llm_model}
     for annotation in annotations:
-        key = (int(annotation["aid"]), int(annotation["rpid"]))
+        run_id = str(annotation["run_id"])
+        key = (run_id, int(annotation["aid"]), int(annotation["rpid"]))
         raw = source.get(key)
         source_found = raw is not None
         if source_found:
@@ -203,14 +226,15 @@ def align_baselines(annotations: Sequence[Mapping[str, Any]], run_dir: str,
         dictionary_prediction = analyze_sentiment(text) if text else None
         if dictionary_prediction:
             coverage["dictionary_predicted"] += 1
-        video_dir = _find_video_dir(run_dir, key[0])
+        source_run_dir = run_by_id.get(run_id)
+        video_dir = _find_video_dir(source_run_dir, key[1]) if source_run_dir else None
         video_key = video_dir or ""
         if video_key not in llm_by_video:
             llm_by_video[video_key] = _load_llm_labels(video_dir, llm_model)
-        llm_prediction = _llm_sentiment(llm_by_video[video_key].get(str(key[1])))
+        llm_prediction = _llm_sentiment(llm_by_video[video_key].get(str(key[2])))
         if llm_prediction:
             coverage["llm_predicted"] += 1
-        aligned.append({"aid": key[0], "rpid": key[1],
+        aligned.append({"run_id": run_id, "aid": key[1], "rpid": key[2],
                         "gold_sentiment": annotation["gold_sentiment"],
                         "sarcasm": annotation["sarcasm"], "source_found": source_found,
                         "dictionary_sentiment": dictionary_prediction,
@@ -393,12 +417,14 @@ def evaluate_prediction_rows(rows: Sequence[Mapping[str, Any]], *,
     return result
 
 
-def evaluate(annotations: Sequence[Mapping[str, Any]], run_dir: str, *,
+def evaluate(annotations: Sequence[Mapping[str, Any]], run_dir: str | Sequence[str], *,
              llm_model: str = "deepseek-chat", bootstrap: int = 0, seed: int = 42) -> dict[str, Any]:
     """评测项目词典基线和已有 LLM 缓存。"""
     aligned, coverage = align_baselines(annotations, run_dir, llm_model=llm_model)
+    run_paths = _run_paths(run_dir)
     return {
-        "schema_version": 1, "run_dir": os.path.abspath(run_dir),
+        "schema_version": 1,
+        "run_dir": run_paths[0] if len(run_paths) == 1 else run_paths,
         "annotation_rows": len(annotations), "coverage": coverage,
         "models": {
             "dictionary": _model_metrics(aligned, "dictionary_sentiment", bootstrap=bootstrap, seed=seed),
@@ -411,7 +437,7 @@ def evaluate(annotations: Sequence[Mapping[str, Any]], run_dir: str, *,
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="评估 B 站评论人工标注与情感/反讽基线")
     parser.add_argument("--annotations", required=True, help="人工标注 JSONL 或 CSV")
-    parser.add_argument("--run-dir", required=True, help="已有采集运行目录")
+    parser.add_argument("--run-dir", required=True, nargs="+", help="一个或多个已有采集运行目录")
     parser.add_argument("--llm-model", default="deepseek-chat", help="缓存 LLM 标签对应模型名")
     parser.add_argument("--bootstrap", type=int, default=0, help="按 aid bootstrap 次数，0 表示不计算")
     parser.add_argument("--seed", type=int, default=42, help="bootstrap 随机种子")

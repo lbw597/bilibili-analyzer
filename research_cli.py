@@ -84,7 +84,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     evaluate = sub.add_parser("evaluate", help="评估词典和已有 LLM 基线")
     evaluate.add_argument("annotations")
-    evaluate.add_argument("--run-dir", required=True, help="与标注记录对应的运行目录")
+    evaluate.add_argument("--run-dir", required=True, nargs="+", help="与标注记录对应的一个或多个运行目录")
     evaluate.add_argument("--llm-model", default=None, help="已有 llm_sentiment 标签的模型名")
     evaluate.add_argument("--bootstrap", type=int, default=0, help="按 aid 分组 bootstrap 次数，0 表示不计算")
     evaluate.add_argument("--seed", type=int, default=42)

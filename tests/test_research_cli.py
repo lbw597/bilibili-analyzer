@@ -39,6 +39,7 @@ def test_evaluate_command_writes_report_and_reads_models(tmp_path, monkeypatch, 
     assert research_cli.main([
         "evaluate", str(annotation_path), "--run-dir", "run-dir", "--output", str(output),
     ]) == 0
+    assert calls["run_dir"] == ["run-dir"]
     assert calls["llm_model"] == "deepseek-chat" and calls["bootstrap"] == 0
     assert json.loads(output.read_text(encoding="utf-8"))["models"]["dictionary"]["sentiment"]["macro_f1"] == 0.75
     assert "macro_f1=0.75" in capsys.readouterr().out

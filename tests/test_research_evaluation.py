@@ -127,3 +127,24 @@ def test_align_and_evaluate_dictionary_and_cached_llm(tmp_path):
     assert report["models"]["dictionary"]["sentiment"]["n"] == 3
     assert report["models"]["dictionary"]["sentiment"]["bootstrap_accuracy"]["groups"] == 1
     assert report["models"]["dictionary"]["sarcasm"]["n"] == 0
+
+
+def test_align_supports_multiple_runs_with_same_aid_and_rpid(tmp_path):
+    run1 = _make_run(tmp_path)
+    run2 = tmp_path / "run2"
+    video = run2 / "1_视频乙"
+    video.mkdir(parents=True)
+    (video / "comments.json").write_text(
+        json.dumps([{"rpid": 101, "content": "这也太烂了"}], ensure_ascii=False),
+        encoding="utf-8",
+    )
+    annotations = [
+        _row(1, 101, "视频甲", "", "positive"),
+        {**_row(1, 101, "视频乙", "", "negative"), "run_id": run2.name},
+    ]
+
+    aligned, coverage = evaluation.align_baselines(annotations, [str(run1), str(run2)])
+
+    assert coverage["source_found"] == 2
+    assert aligned[0]["dictionary_sentiment"] == "positive"
+    assert aligned[1]["dictionary_sentiment"] == "negative"
