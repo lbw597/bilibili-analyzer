@@ -1,0 +1,606 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:bilibili-analyzer:mobile-report:1.0",
+  "title": "Bilibili Analyzer mobile report and report list v1",
+  "description": "Versioned read-only export contract for Bilibili Analyzer. No raw user identifiers or credentials.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/report"
+    },
+    {
+      "$ref": "#/$defs/report_list"
+    }
+  ],
+  "$defs": {
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "run_id",
+        "series",
+        "generated_at_raw",
+        "timezone",
+        "collector_status",
+        "completed_videos",
+        "planned_videos"
+      ],
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$"
+        },
+        "series": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "number",
+            "name"
+          ],
+          "properties": {
+            "number": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "name": {
+              "type": "string",
+              "maxLength": 256
+            }
+          }
+        },
+        "generated_at_raw": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 80
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "timezone": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "collector_status": {
+          "enum": [
+            "complete",
+            "partial",
+            "unknown"
+          ]
+        },
+        "completed_videos": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "planned_videos": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "videos",
+        "comments",
+        "sub_replies",
+        "danmaku",
+        "views"
+      ],
+      "properties": {
+        "videos": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "comments": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "sub_replies": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "danmaku": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "views": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    "collection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "strategy",
+        "completeness",
+        "reported_total"
+      ],
+      "properties": {
+        "strategy": {
+          "enum": [
+            "full",
+            "maximized",
+            "time",
+            "unknown"
+          ]
+        },
+        "completeness": {
+          "enum": [
+            "complete",
+            "partial",
+            "unknown"
+          ]
+        },
+        "reported_total": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "views",
+        "comments",
+        "sub_replies",
+        "danmaku",
+        "danmaku_density_per_minute"
+      ],
+      "properties": {
+        "views": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "comments": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "sub_replies": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "danmaku": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "danmaku_density_per_minute": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "sentiment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "method",
+        "model_id",
+        "model_revision",
+        "context",
+        "counts",
+        "classified_comments",
+        "abstained_comments",
+        "unprocessed_comments",
+        "total_comments",
+        "coverage_ratio"
+      ],
+      "properties": {
+        "method": {
+          "enum": [
+            "dictionary",
+            "model",
+            "unavailable"
+          ]
+        },
+        "model_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 256
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "model_revision": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 160
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "context": {
+          "enum": [
+            "comment_only",
+            "title_and_comment",
+            "thread_and_comment",
+            "unknown"
+          ]
+        },
+        "counts": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "positive",
+            "neutral",
+            "negative"
+          ],
+          "properties": {
+            "positive": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "neutral": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "negative": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          }
+        },
+        "classified_comments": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "abstained_comments": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "unprocessed_comments": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "total_comments": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "coverage_ratio": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    },
+    "quote": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "text",
+        "likes",
+        "replies"
+      ],
+      "properties": {
+        "text": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "likes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "replies": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    "peak": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "second",
+        "density_per_6_seconds",
+        "samples",
+        "bilibili_url"
+      ],
+      "properties": {
+        "second": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "density_per_6_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "samples": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 24
+          },
+          "maxItems": 4
+        },
+        "bilibili_url": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 256,
+              "pattern": "^https://www\\.bilibili\\.com/video/BV[A-Za-z0-9]+(?:\\?t=[0-9]+|\\?p=[1-9][0-9]*&t=[0-9]+)?$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "video": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "aid",
+        "bvid",
+        "title",
+        "owner_name",
+        "bilibili_url",
+        "duration_seconds",
+        "collection",
+        "metrics",
+        "sentiment",
+        "top_comments",
+        "peaks"
+      ],
+      "properties": {
+        "aid": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,23}$"
+        },
+        "bvid": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^BV[A-Za-z0-9]{1,32}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "owner_name": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "bilibili_url": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 256,
+              "pattern": "^https://www\\.bilibili\\.com/video/BV[A-Za-z0-9]+(?:\\?t=[0-9]+|\\?p=[1-9][0-9]*&t=[0-9]+)?$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "duration_seconds": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "collection": {
+          "$ref": "#/$defs/collection"
+        },
+        "metrics": {
+          "$ref": "#/$defs/metrics"
+        },
+        "sentiment": {
+          "$ref": "#/$defs/sentiment"
+        },
+        "top_comments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/quote"
+          },
+          "maxItems": 3
+        },
+        "peaks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/peak"
+          },
+          "maxItems": 5
+        }
+      }
+    },
+    "report": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "kind",
+        "report_id",
+        "exported_at",
+        "source",
+        "summary",
+        "videos"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "1.0"
+        },
+        "kind": {
+          "const": "bilibili-analyzer.mobile-report"
+        },
+        "report_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$"
+        },
+        "exported_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "(?:Z|[+-][0-9]{2}:[0-9]{2})$",
+          "maxLength": 80
+        },
+        "source": {
+          "$ref": "#/$defs/source"
+        },
+        "summary": {
+          "$ref": "#/$defs/summary"
+        },
+        "videos": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/video"
+          },
+          "maxItems": 2000
+        }
+      }
+    },
+    "report_list_item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "report_id",
+        "exported_at",
+        "source",
+        "summary",
+        "detail_available"
+      ],
+      "properties": {
+        "report_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$"
+        },
+        "exported_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "(?:Z|[+-][0-9]{2}:[0-9]{2})$",
+          "maxLength": 80
+        },
+        "source": {
+          "$ref": "#/$defs/source"
+        },
+        "summary": {
+          "$ref": "#/$defs/summary"
+        },
+        "detail_available": {
+          "type": "boolean"
+        }
+      }
+    },
+    "report_list": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "kind",
+        "exported_at",
+        "items",
+        "next_cursor"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "1.0"
+        },
+        "kind": {
+          "const": "bilibili-analyzer.mobile-report-list"
+        },
+        "exported_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "(?:Z|[+-][0-9]{2}:[0-9]{2})$",
+          "maxLength": 80
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/report_list_item"
+          },
+          "maxItems": 100
+        },
+        "next_cursor": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 512
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

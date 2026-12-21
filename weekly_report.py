@@ -676,9 +676,9 @@ def _insights(videos: list[dict], summary: dict, radar: dict | None, overlap: di
 
 # ── 运行目录 ──────────────────────────────────────────
 
-def _complete_series(series: dict) -> dict:
+def _complete_series(series: dict, *, allow_network: bool = True) -> dict:
     """采集时获取期号信息失败会导致期名为空，这里尝试从期号列表补上（失败则保持原样）"""
-    if not series.get("number") or series.get("name"):
+    if not allow_network or not series.get("number") or series.get("name"):
         return series
     try:
         from ranking import fetch_weekly_series
@@ -688,7 +688,7 @@ def _complete_series(series: dict) -> dict:
         return series
 
 
-def analyze_run(run_dir: str, embed_media: bool = True) -> dict:
+def analyze_run(run_dir: str, embed_media: bool = True, *, allow_network: bool = True) -> dict:
     state = _load_json(os.path.join(run_dir, "resume_state.json"), {})
     meta = state.get("videos", {})
     videos = []
@@ -705,7 +705,7 @@ def analyze_run(run_dir: str, embed_media: bool = True) -> dict:
         summary["llm_model"] = llm["model_label"]
     return {
         "run_dir": os.path.basename(os.path.normpath(run_dir)),
-        "series": _complete_series(_series_info(run_dir, state) or {}),
+        "series": _complete_series(_series_info(run_dir, state) or {}, allow_network=allow_network),
         "videos": videos,
         "summary": summary,
         "llm": llm,
@@ -740,9 +740,12 @@ def _public(video: dict) -> dict:
     return {k: v for k, v in video.items() if not k.startswith("_")}
 
 
-def build_report_data(run_dir: str, compare_dir: str | None = None) -> dict:
-    current = analyze_run(run_dir)
-    previous = analyze_run(compare_dir, embed_media=False) if compare_dir else None
+def build_report_data(run_dir: str, compare_dir: str | None = None, *,
+                      allow_network: bool = True, embed_media: bool = True) -> dict:
+    """Build the read model; offline callers leave a missing series name empty."""
+    current = analyze_run(run_dir, embed_media=embed_media, allow_network=allow_network)
+    previous = (analyze_run(compare_dir, embed_media=False, allow_network=allow_network)
+                if compare_dir else None)
     radar = _meme_radar(current["videos"], previous["videos"] if previous else None)
     overlap = _audience_overlap(current["videos"])
 
@@ -822,12 +825,13 @@ def _digest(data: dict, run_dir: str) -> dict:
 
 
 def generate_weekly_report(run_dir: str, compare_dir: str | None = None,
-                           output_path: str | None = None) -> str:
+                           output_path: str | None = None, *,
+                           allow_network: bool = True) -> str:
     """生成周报网页，返回文件路径。compare_dir 为 None 时自动寻找上一期。
     同时写出本期摘要，并刷新输出根目录的总览页"""
     if compare_dir is None:
         compare_dir = find_previous_run(run_dir)
-    data = build_report_data(run_dir, compare_dir)
+    data = build_report_data(run_dir, compare_dir, allow_network=allow_network)
     series = data["series"]
     title = f"每周必看第 {series['number']} 期周报" if series.get("number") else "每周必看周报"
     output_path = output_path or os.path.join(run_dir, OUTPUT_NAME)

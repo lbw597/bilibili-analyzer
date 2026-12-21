@@ -1,0 +1,113 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Verify Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.14"]
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Require a repository license before publishing
+        run: test -s LICENSE
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Install dependencies
+        run: python -m pip install -r requirements-dev.txt
+      - name: Compile sources
+        run: python -m compileall -q .
+      - name: Run tests
+        run: python -m pytest -q
+
+  release:
+    name: Package and publish release
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate release tag
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+            echo "This workflow only accepts tag refs." >&2
+            exit 1
+          fi
+          tag="${GITHUB_REF_NAME}"
+          if [[ ! "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
+            echo "Unsupported tag; use vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.1." >&2
+            exit 1
+          fi
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+      - name: Build source archive and checksum
+        id: package
+        shell: bash
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          archive="bilibili-analyzer-${TAG}.tar.gz"
+          git archive \
+            --format=tar.gz \
+            --worktree-attributes \
+            --prefix="bilibili-analyzer-${TAG}/" \
+            "${GITHUB_SHA}" > "dist/${archive}"
+
+          forbidden='(^|/)(research_private|bilibili_output|output)(/|$)|(^|/)(\.sessdata|\.deepseek_key|\.env[^/]*)$|\.(gguf|safetensors|pt|pth|bin|ckpt|onnx|pem|key|log|sqlite|sqlite3|db)$'
+          if forbidden_entries="$(tar -tzf "dist/${archive}" | grep -Ei "${forbidden}")"; then
+            echo "Private data, output, credentials, or model paths found in source archive:" >&2
+            printf '%s\n' "${forbidden_entries}" >&2
+            exit 1
+          fi
+          test "$(tar -tzf "dist/${archive}" | wc -l)" -gt 1
+
+          (cd dist && sha256sum "${archive}" > "${archive}.sha256")
+          {
+            echo "archive=${archive}"
+            echo "checksum=${archive}.sha256"
+          } >> "${GITHUB_OUTPUT}"
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          ARCHIVE: ${{ steps.package.outputs.archive }}
+          CHECKSUM: ${{ steps.package.outputs.checksum }}
+        run: |
+          set -euo pipefail
+          prerelease=()
+          if [[ "${TAG}" == *-* ]]; then
+            prerelease+=(--prerelease)
+          fi
+          gh release create "${TAG}" \
+            "dist/${ARCHIVE}" \
+            "dist/${CHECKSUM}" \
+            --verify-tag \
+            --title "${TAG}" \
+            --generate-notes \
+            "${prerelease[@]}"

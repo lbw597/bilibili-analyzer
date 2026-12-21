@@ -97,6 +97,25 @@ python dashboard.py bilibili_output/20260911_180000          # 另开一个终�
 
 看板显示已完成视频数、按评论量计的进度、当前视频所处阶段和翻页进度、网络重试/失败事件、预计剩余时间，以及每个视频的评论数和弹幕数。完整采集和 `--comments-only` 评论重采都支持。连续 3 个视频失败时程序会自动暂停。
 
+### 本地桌面 GUI（可选）
+
+项目提供轻量的 Tkinter 桌面壳，用来选择运行目录、查看离线采集进度，并打开或生成周报。采集仍在单独的终端运行，GUI 与 Android、研究模型依赖保持独立。
+
+    python gui_app.py
+    python gui_app.py bilibili_output/20260911_180000
+    python -m gui
+
+选择运行目录后，窗口每 5 秒刷新状态。点击周报链接会用默认浏览器离线打开本地 HTML；点击“生成并打开”会在后台调用现有周报逻辑，完成后打开报告。无需额外 pip 依赖，Python 安装需带 tkinter 组件（Linux 发行版可能需要另装系统 tkinter 包）。
+
+### 移动端报告导出（实验性）
+
+安卓首版先读取经过白名单筛选的 JSON，不直接读取运行目录。已有运行目录即可导出 v1 契约；输出会标记采集状态为 complete、partial 或 unknown：
+
+    python export_mobile_report.py bilibili_output/20260911_180000
+    python export_mobile_report.py bilibili_output/20260911_180000 -o exports/report.json --report-id issue-389-v1
+
+导出只读取本地运行数据并生成白名单 JSON，不发送网络请求，也不复制 comments.json / danmaku.json 原始全集。每条视频最多带 3 条评论摘录（每条最多 140 字）和 5 个高潮区间的弹幕样本（每区间最多 4 条、每条最多 24 字）；不包含 Cookie、评论者 UID/昵称、mid_hash、本机绝对路径或图片。导出上限为 8 MiB、2000 条视频，超限时拒绝写文件。评论和弹幕摘录是原始用户文本，白名单不做联系方式或其他个人信息识别，分享前请人工检查；视频投稿者名称仍会保留。缺少期名时保留空值。字段定义与合成示例见 [contracts/mobile-report-v1.schema.json](contracts/mobile-report-v1.schema.json) 和 [android-port-plan.md](android-port-plan.md)。M0 导出器及契约测试已完成；Android 应用和 APK 尚未提供。
+
 ### 周报网页
 
 每期采集（或评论重采、离线重建）完成后，会在运行目录生成 `weekly_report.html`：单个文件，图片和数据都内嵌，离线双击即可打开。也可以手动生成：
@@ -315,6 +334,10 @@ python mcp_integrator.py --list  bilibili_output/<运行目录>   # 查看待分
 # 由 agent 按清单调用图像分析工具，把结果写入各任务的 result_path
 python mcp_integrator.py --apply bilibili_output/<运行目录>   # 合并结果并重新生成报告
 ```
+
+## 发布
+
+源码归档和校验和由仅在版本 tag 触发的 [Release workflow](.github/workflows/release.yml) 生成；发布检查项和说明模板见 [RELEASE.md](RELEASE.md)。版本号以 `vMAJOR.MINOR.PATCH` tag 为准。当前仓库尚未包含 `LICENSE` 或 `NOTICE`，首个开源版本前需要维护者选择适用许可证。
 
 ## 开发
 

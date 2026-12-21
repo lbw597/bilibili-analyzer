@@ -1,0 +1,32 @@
+{
+  "schema_version": "1.0",
+  "kind": "bilibili-analyzer.mobile-report-list",
+  "exported_at": "2026-12-21T10:00:00+08:00",
+  "items": [
+    {
+      "report_id": "synthetic-report-101-v1",
+      "exported_at": "2026-12-21T10:00:00+08:00",
+      "source": {
+        "run_id": "synthetic-run-101",
+        "series": {
+          "number": 101,
+          "name": "合成示例期"
+        },
+        "generated_at_raw": "2026-12-21 10:00",
+        "timezone": null,
+        "collector_status": "complete",
+        "completed_videos": 1,
+        "planned_videos": 1
+      },
+      "summary": {
+        "videos": 1,
+        "comments": 4,
+        "sub_replies": 2,
+        "danmaku": 12,
+        "views": 1234
+      },
+      "detail_available": true
+    }
+  ],
+  "next_cursor": null
+}

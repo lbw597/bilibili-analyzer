@@ -2,3 +2,24 @@
 * text=auto eol=lf
 *.png binary
 *.jpg binary
+
+# Keep private data, runtime output, credentials, and model weights out of git archives.
+research_private export-ignore
+bilibili_output export-ignore
+output export-ignore
+.sessdata export-ignore
+.deepseek_key export-ignore
+.env* export-ignore
+*.gguf export-ignore
+*.safetensors export-ignore
+*.pt export-ignore
+*.pth export-ignore
+*.bin export-ignore
+*.ckpt export-ignore
+*.onnx export-ignore
+*.pem export-ignore
+*.key export-ignore
+*.log export-ignore
+*.sqlite export-ignore
+*.sqlite3 export-ignore
+*.db export-ignore
