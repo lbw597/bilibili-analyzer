@@ -156,12 +156,12 @@ def _sentiment(video: dict) -> dict:
     classified = sum(counts.values())
     if classified > total:
         raise ExportError(f"sentiment counts exceed comments for aid={video.get('aid')}")
-    method = "dictionary"
+    method = "dictionary" if total else "unavailable"
     return {
         "method": method,
         "model_id": None,
         "model_revision": None,
-        "context": "comment_only",
+        "context": "comment_only" if total else "unknown",
         "counts": counts,
         "classified_comments": classified,
         "abstained_comments": 0,
@@ -288,9 +288,9 @@ def export_report(run_dir: str | os.PathLike[str], output_path: str | os.PathLik
         except ValueError:
             pass
         else:
-            if target_path.name != "mobile-report-v1.json":
+            if target_path != run_path / "mobile-report-v1.json":
                 raise ExportError(
-                    "output inside a run directory must be named mobile-report-v1.json; "
+                    "output inside a run directory must be its root mobile-report-v1.json; "
                     "refusing to overwrite source or report files"
                 )
     data = build_report_data(str(run_path), allow_network=False, embed_media=False)

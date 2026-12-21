@@ -22,8 +22,11 @@ class AnalyzerApp:
         self.summary = tk.StringVar(value="请选择运行目录")
         self.detail = tk.StringVar(value="读取本地采集日志和断点清单，每 5 秒刷新")
         self.report_label = tk.StringVar(value="尚未生成周报")
+        self.mobile_export_label = tk.StringVar(value="Android JSON 尚未导出")
         self._messages: Queue = Queue()
+        self._mobile_export_messages: Queue = Queue()
         self._report_running = False
+        self._mobile_export_running = False
         self._linked_report: Path | None = None
         self._report_generation = 0
         self._directory_value = self.directory.get()
@@ -59,6 +62,13 @@ class AnalyzerApp:
         self.report_link.bind("<Button-1>", lambda _event: self.open_report())
         self.generate_button = ttk.Button(report_box, text="生成并打开", command=self.generate_report)
         self.generate_button.grid(row=0, column=1, padx=(8, 0))
+        self.export_button = ttk.Button(
+            report_box, text="导出 Android JSON…", command=self.export_mobile_json,
+        )
+        self.export_button.grid(row=0, column=2, padx=(8, 0))
+        ttk.Label(report_box, textvariable=self.mobile_export_label, wraplength=670).grid(
+            row=1, column=0, columnspan=3, sticky="w", pady=(8, 0),
+        )
 
         event_box = ttk.LabelFrame(outer, text="最近事件", padding=8)
         event_box.grid(row=3, column=0, columnspan=4, sticky="nsew")
@@ -89,6 +99,8 @@ class AnalyzerApp:
         self._directory_value = current
         self._report_generation += 1
         self._set_report_link(None)
+        if self._mobile_export_running:
+            self.mobile_export_label.set("运行目录已更改；旧目录 Android JSON 导出结果将丢弃")
         if self._report_running:
             self.report_label.set("运行目录已更改；旧目录报告完成后将丢弃结果")
 
@@ -124,10 +136,10 @@ class AnalyzerApp:
 
     def _close_window(self):
         """Keep the window alive until a background report write has finished."""
-        if self._report_running:
+        if self._report_running or self._mobile_export_running:
             messagebox.showinfo(
-                "周报仍在生成",
-                "周报正在后台生成，请等待完成后再关闭窗口。",
+                "后台任务仍在运行",
+                "周报或 Android JSON 正在后台生成，请等待任务完成后再关闭窗口。",
                 parent=self.root,
             )
             return
@@ -172,6 +184,48 @@ class AnalyzerApp:
             self.report_label.set(f"无法启动周报生成：{exc}")
             messagebox.showerror("生成周报失败", str(exc), parent=self.root)
 
+    def export_mobile_json(self):
+        """Export the selected run to a user-chosen v1 JSON file off the Tk thread."""
+        if self._mobile_export_running:
+            return
+        try:
+            directory = normalize_run_dir(self.directory.get())
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("导出 Android JSON", str(exc), parent=self.root)
+            return
+        selected = filedialog.asksaveasfilename(
+            title="导出 Android 离线报告",
+            initialdir=str(directory),
+            initialfile="mobile-report-v1.json",
+            defaultextension=".json",
+            filetypes=(("Android JSON 报告", "*.json"), ("所有文件", "*.*")),
+        )
+        if not selected:
+            return
+        output_path = Path(selected).expanduser().resolve()
+        self._mobile_export_running = True
+        generation = self._report_generation
+        self.mobile_export_label.set("正在导出 Android JSON…")
+        self.export_button.configure(state="disabled")
+
+        def worker():
+            try:
+                # Import lazily so opening the GUI does not eagerly load the report stack.
+                from export_mobile_report import export_report
+
+                export_report(directory, output_path)
+                self._mobile_export_messages.put((generation, output_path, None))
+            except Exception as exc:
+                self._mobile_export_messages.put((generation, None, str(exc)))
+
+        try:
+            threading.Thread(target=worker, daemon=False, name="mobile-json-export").start()
+        except Exception as exc:
+            self._mobile_export_running = False
+            self.export_button.configure(state="normal")
+            self.mobile_export_label.set(f"无法启动 Android JSON 导出：{exc}")
+            messagebox.showerror("导出 Android JSON 失败", str(exc), parent=self.root)
+
     def _poll_messages(self):
         try:
             generation, report, error = self._messages.get_nowait()
@@ -184,9 +238,7 @@ class AnalyzerApp:
                 # The user selected another directory while the worker was running.
                 # Its output may exist on disk, but it must not replace/open this run's report.
                 self.report_label.set("所选目录已更改；旧目录生成结果已丢弃")
-                self.root.after(100, self._poll_messages)
-                return
-            if error:
+            elif error:
                 self._set_report_link(None)
                 self.report_label.set(f"周报生成失败：{error}")
                 messagebox.showerror("生成周报失败", error, parent=self.root)
@@ -198,6 +250,21 @@ class AnalyzerApp:
                     open_offline_report(report.parent)
                 except OSError as exc:
                     messagebox.showerror("打开周报失败", str(exc), parent=self.root)
+
+        try:
+            generation, output_path, error = self._mobile_export_messages.get_nowait()
+        except Empty:
+            pass
+        else:
+            self._mobile_export_running = False
+            self.export_button.configure(state="normal")
+            if generation != self._report_generation:
+                self.mobile_export_label.set("所选目录已更改；旧目录 Android JSON 导出结果已丢弃")
+            elif error:
+                self.mobile_export_label.set(f"Android JSON 导出失败：{error}")
+                messagebox.showerror("导出 Android JSON 失败", error, parent=self.root)
+            else:
+                self.mobile_export_label.set(f"Android JSON 已导出：{output_path}")
         self.root.after(100, self._poll_messages)
 
 

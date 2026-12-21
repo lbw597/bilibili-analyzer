@@ -170,6 +170,12 @@ def test_export_refuses_to_overwrite_source_file(tmp_path):
     with pytest.raises(export_mobile_report.ExportError, match="refusing to overwrite"):
         export_mobile_report.export_report(run, source)
     assert source.read_text(encoding="utf-8") == original
+    nested = run / "exports" / "mobile-report-v1.json"
+    nested.parent.mkdir()
+    nested.write_text("previous nested file", encoding="utf-8")
+    with pytest.raises(export_mobile_report.ExportError, match="root mobile-report-v1.json"):
+        export_mobile_report.export_report(run, nested)
+    assert nested.read_text(encoding="utf-8") == "previous nested file"
 
 
 def test_empty_run_and_legacy_stats_export_unknowns(tmp_path):
@@ -196,6 +202,8 @@ def test_empty_run_and_legacy_stats_export_unknowns(tmp_path):
     assert old_video["collection"]["strategy"] == "time"
     assert old_video["collection"]["completeness"] == "unknown"
     assert old_video["duration_seconds"] is None
+    assert old_video["sentiment"]["method"] == "unavailable"
+    assert old_video["sentiment"]["context"] == "unknown"
     assert legacy_report["source"]["collector_status"] == "unknown"
 
 

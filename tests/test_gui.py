@@ -126,12 +126,16 @@ def _app_for_message_poll(generation, result):
     app = AnalyzerApp.__new__(AnalyzerApp)
     app.root = Mock()
     app.generate_button = Mock()
+    app.export_button = Mock()
     app.report_label = Mock()
+    app.mobile_export_label = Mock()
     app.report_link = Mock()
     app._messages = Queue()
+    app._mobile_export_messages = Queue()
     app._messages.put((generation, *result))
     app._report_generation = generation
     app._report_running = True
+    app._mobile_export_running = False
     app.refresh = Mock()
     return app
 
@@ -162,6 +166,7 @@ def test_directory_change_increments_report_generation():
     app._directory_value = "old-run"
     app._report_generation = 5
     app._report_running = True
+    app._mobile_export_running = False
     app.report_link = Mock()
     app.report_label = Mock()
 
@@ -197,6 +202,7 @@ def test_report_thread_start_error_restores_close_path(monkeypatch):
     app.directory = Mock()
     app.directory.get.return_value = "run"
     app._report_running = False
+    app._mobile_export_running = False
     app._report_generation = 0
     app._linked_report = None
     app.report_label = Mock()
@@ -221,3 +227,129 @@ def test_report_thread_start_error_restores_close_path(monkeypatch):
     show_error.assert_called_once()
     app._close_window()
     app.root.destroy.assert_called_once_with()
+
+
+def _mobile_export_app(run, generation=1):
+    from gui.app import AnalyzerApp
+
+    app = AnalyzerApp.__new__(AnalyzerApp)
+    app.root = Mock()
+    app.directory = Mock()
+    app.directory.get.return_value = str(run)
+    app._report_generation = generation
+    app._report_running = False
+    app._mobile_export_running = False
+    app._messages = Queue()
+    app._mobile_export_messages = Queue()
+    app.report_label = Mock()
+    app.generate_button = Mock()
+    app.mobile_export_label = Mock()
+    app.export_button = Mock()
+    return app
+
+
+def test_mobile_export_uses_save_as_and_independent_background_queue(tmp_path, monkeypatch):
+    import export_mobile_report
+    from gui.app import AnalyzerApp
+
+    run = tmp_path / "run"
+    run.mkdir()
+    output = tmp_path / "mobile-report-v1.json"
+    app = _mobile_export_app(run, generation=7)
+    calls = []
+    monkeypatch.setattr("gui.app.normalize_run_dir", lambda _path: run.resolve())
+    monkeypatch.setattr("gui.app.filedialog.asksaveasfilename", lambda **kwargs: (
+        calls.append(kwargs) or str(output)
+    ))
+    monkeypatch.setattr(export_mobile_report, "export_report",
+                        lambda source, target: calls.append((source, target)))
+
+    class ImmediateThread:
+        def __init__(self, *, target, daemon, name):
+            assert daemon is False and name == "mobile-json-export"
+            self.target = target
+
+        def start(self):
+            self.target()
+
+    monkeypatch.setattr("gui.app.threading.Thread", ImmediateThread)
+    app.export_mobile_json()
+
+    assert calls[0]["initialfile"] == "mobile-report-v1.json"
+    assert calls[0]["defaultextension"] == ".json"
+    assert calls[1] == (run.resolve(), output.resolve())
+    assert app._mobile_export_running
+    assert not app._report_running
+    assert app.generate_button.configure.call_count == 0
+
+    app._poll_messages()
+
+    assert not app._mobile_export_running
+    assert app.export_button.configure.call_args.kwargs == {"state": "normal"}
+    assert str(output.resolve()) in app.mobile_export_label.set.call_args.args[0]
+    assert app.report_label.set.call_count == 0
+
+
+def test_mobile_export_failure_is_shown_without_changing_html_state(tmp_path):
+    app = _mobile_export_app(tmp_path)
+    app._mobile_export_running = True
+    app._mobile_export_messages.put((1, None, "bad JSON"))
+
+    with patch("gui.app.messagebox.showerror") as show_error:
+        app._poll_messages()
+
+    assert not app._mobile_export_running
+    assert app.export_button.configure.call_args.kwargs == {"state": "normal"}
+    assert "bad JSON" in app.mobile_export_label.set.call_args.args[0]
+    assert app.report_label.set.call_count == 0
+    assert not app._report_running
+    show_error.assert_called_once()
+
+
+def test_mobile_export_result_for_old_directory_is_discarded(tmp_path):
+    app = _mobile_export_app(tmp_path, generation=3)
+    app._mobile_export_running = True
+    app._mobile_export_messages.put((2, tmp_path / "old.json", None))
+
+    with patch("gui.app.messagebox.showerror") as show_error:
+        app._poll_messages()
+
+    assert not app._mobile_export_running
+    assert app.export_button.configure.call_args.kwargs == {"state": "normal"}
+    assert "已丢弃" in app.mobile_export_label.set.call_args.args[0]
+    assert app.report_label.set.call_count == 0
+    show_error.assert_not_called()
+
+
+def test_mobile_export_blocks_close_until_worker_finishes(tmp_path):
+    app = _mobile_export_app(tmp_path)
+    app._mobile_export_running = True
+    with patch("gui.app.messagebox.showinfo") as show_info:
+        app._close_window()
+    app.root.destroy.assert_not_called()
+    show_info.assert_called_once()
+
+
+def test_mobile_export_thread_start_failure_restores_only_its_button(tmp_path, monkeypatch):
+    app = _mobile_export_app(tmp_path)
+    monkeypatch.setattr("gui.app.normalize_run_dir", lambda _path: tmp_path.resolve())
+    monkeypatch.setattr("gui.app.filedialog.asksaveasfilename", lambda **_kwargs: (
+        str(tmp_path / "mobile-report-v1.json")
+    ))
+
+    class BrokenThread:
+        def __init__(self, **_kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("thread unavailable")
+
+    monkeypatch.setattr("gui.app.threading.Thread", BrokenThread)
+    with patch("gui.app.messagebox.showerror") as show_error:
+        app.export_mobile_json()
+
+    assert not app._mobile_export_running
+    assert app.export_button.configure.call_args.kwargs == {"state": "normal"}
+    assert app.generate_button.configure.call_count == 0
+    assert "thread unavailable" in app.mobile_export_label.set.call_args.args[0]
+    show_error.assert_called_once()

@@ -105,7 +105,7 @@ python dashboard.py bilibili_output/20260911_180000          # 另开一个终�
     python gui_app.py bilibili_output/20260911_180000
     python -m gui
 
-选择运行目录后，窗口每 5 秒刷新状态。点击周报链接会用默认浏览器离线打开本地 HTML；点击“生成并打开”会在后台调用现有周报逻辑，完成后打开报告。无需额外 pip 依赖，Python 安装需带 tkinter 组件（Linux 发行版可能需要另装系统 tkinter 包）。
+选择运行目录后，窗口每 5 秒刷新状态。点击周报链接会用默认浏览器离线打开本地 HTML；“生成并打开”会在后台生成周报；“导出 Android JSON…”会打开另存为对话框，并在后台生成移动端 v1 JSON，完成或失败都会在窗口显示状态。两种任务互不占用按钮状态，切换运行目录后旧目录结果会被丢弃。无需额外 pip 依赖，Python 安装需带 tkinter 组件（Linux 发行版可能需要另装系统 tkinter 包）。
 
 ### 移动端报告导出（实验性）
 
