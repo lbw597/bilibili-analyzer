@@ -67,6 +67,93 @@ def test_pairing_uses_keys_and_handles_uncertainty_separately_from_neutral(tmp_p
     assert report["reference"] is None
 
 
+def test_unsupported_prediction_capabilities_are_not_reported_as_outputs(tmp_path):
+    title_row = _prediction(sarcasm=None, sufficient=None)
+    comment_row = _prediction(mode="comment", sarcasm=None, sufficient=None)
+    capabilities = {"sentiment": True, "sarcasm": False, "context_sufficient": False}
+    title_row["prediction_capabilities"] = dict(capabilities)
+    comment_row["prediction_capabilities"] = dict(capabilities)
+    title, comment = _inputs(tmp_path, [title_row], [comment_row])
+    reference = _jsonl(tmp_path / "reference.jsonl", [_reference()])
+
+    report, rows = comparison.compare_context_pair(
+        title, comment, reference_path=reference, expected_rows=1)
+    output = comparison.write_context_comparison(report, rows, tmp_path / "unsupported-report")
+    markdown = (output / "comparison.md").read_text(encoding="utf-8")
+
+    assert report["prediction_capabilities"] == capabilities
+    assert report["all_available_by_mode"]["title"]["sarcasm_counts"] is None
+    assert report["all_available_by_mode"]["title"]["sarcasm_uncertain_rate"] is None
+    assert report["all_available_by_mode"]["title"]["context_sufficient_count"] is None
+    assert report["sarcasm_transitions"]["matrix"] is None
+    assert report["context_sufficient_transitions"]["counts"] is None
+    assert report["reference"]["title"]["sarcasm"]["available"] is False
+    assert report["reference"]["title"]["by_reference_sarcasm"] is None
+    assert report["reference"]["sarcasm_change_on_shared_keys"]["jointly_resolved_rows"] is None
+    assert "未建模" in markdown
+
+
+def test_legacy_bert_placeholders_are_inferred_as_unmodeled(tmp_path):
+    title_row = _prediction(sarcasm="uncertain", sufficient=False)
+    comment_row = _prediction(mode="comment", sarcasm="uncertain", sufficient=False)
+    for row in (title_row, comment_row):
+        row["model"] = "senlou/weibo-sentiment-chinese-bert"
+
+    title, comment = _inputs(tmp_path, [title_row], [comment_row])
+
+    report, pairs = comparison.compare_context_pair(title, comment, expected_rows=1)
+
+    assert report["prediction_capabilities"] == {
+        "sentiment": True, "sarcasm": False, "context_sufficient": False,
+    }
+    assert pairs[0]["title_prediction"]["sarcasm_pred"] is None
+    assert pairs[0]["title_prediction"]["context_sufficient"] is None
+    assert report["all_available_by_mode"]["title"]["sarcasm_uncertain_rate"] is None
+
+
+def test_legacy_cemotion_rows_infer_version_and_drop_comment_topic(tmp_path):
+    title_row = _prediction()
+    comment_row = _prediction(mode="comment")
+    for row in (title_row, comment_row):
+        row.update({
+            "model": "Cemotion@2.2.3",
+            "model_revision": "legacy-assets-sha256:synthetic",
+            "adapter_version": 1,
+        })
+        row.pop("prompt_version")
+        row.pop("sarcasm_pred")
+        row.pop("context_sufficient")
+        row.pop("prediction_capabilities", None)
+    comment_row["topic"] = "legacy title carried by old exporter"
+    title, comment = _inputs(tmp_path, [title_row], [comment_row])
+
+    report, pairs = comparison.compare_context_pair(title, comment, expected_rows=1)
+
+    assert report["prompt_version"] == 1
+    assert report["prediction_capabilities"] == {
+        "sentiment": True, "sarcasm": False, "context_sufficient": False,
+    }
+    assert "topic" not in pairs[0]["comment_prediction"]
+    assert report["sarcasm_transitions"]["available"] is False
+
+
+def test_legacy_qwen_rows_keep_existing_full_capability_format(tmp_path):
+    title_row = _prediction(sarcasm="yes", sufficient=True)
+    comment_row = _prediction(mode="comment", sarcasm="no", sufficient=False)
+    for row in (title_row, comment_row):
+        row["model"] = "Qwen/Qwen2.5-0.5B-Instruct"
+
+    title, comment = _inputs(tmp_path, [title_row], [comment_row])
+
+    report, _ = comparison.compare_context_pair(title, comment)
+
+    assert report["prediction_capabilities"] == {
+        "sentiment": True, "sarcasm": True, "context_sufficient": True,
+    }
+    assert report["sarcasm_transitions"]["available"] is True
+    assert report["context_sufficient_transitions"]["available"] is True
+
+
 def test_equal_key_sets_do_not_claim_full_dataset_coverage_without_expected_size(tmp_path):
     title, comment = _inputs(tmp_path)
 

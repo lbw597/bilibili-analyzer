@@ -169,7 +169,7 @@ py -3.9 -m venv .venv-context-cuda
   --comment-requests research_private/pilot-200/context-comment-only/requests.jsonl `
   --output-dir research_private/pilot-200/qwen-context-paired
 
-.venv-context-cuda\Scripts\python.exe research_context_compare.py `
+python research_context_compare.py `
   --title-predictions research_private/pilot-200/qwen-context-paired/title-predictions.jsonl `
   --comment-predictions research_private/pilot-200/qwen-context-paired/comment-only-predictions.jsonl `
   --reference research_private/pilot-200/codex-review-not-gold.jsonl `
@@ -177,6 +177,55 @@ py -3.9 -m venv .venv-context-cuda
 ```
 
 `--device auto` 默认优先用 CUDA，没有时使用 CPU。试运行可传 `--max-batches 1`；输出会标记覆盖不完整。两组会在同一个进程、同一固定模型 revision 和同一贪心解码设置下按行配对。比较报告把与一次主观参考意见的一致性标作描述性结果，不当成准确率；逐条差异和生成结果留在忽略目录，不入库。当前 200 条探索性试点中，0.5B 模型未输出任何 neutral 或 uncertain 标签，加入标题只改变 7 条情感判断，且与一次主观情感参考意见的一致率约 20%。这些结果说明此轻量模型适合验证配对流程，不适合直接作为项目的情感结论来源。详细限制见研究计划。
+
+另有固定 revision 的中文三分类 BERT 基线 `senlou/weibo-sentiment-chinese-bert`（Apache-2.0，训练域为微博）。`research_context_classifier.py` 用 softmax 置信度低于 0.60 标成 `uncertain`；这个阈值尚未在 B 站金标集校准。它能分正面/中性/负面，但不判断反讽，也不预测语境是否充分。200 条同批试点首次运行耗时 22.3 秒，能力字段和截断记录修正后复跑耗时 22.6 秒；标题版和纯评论版各完整覆盖 200 条。与一次主观非金标意见的一致率分别为 53.5% 和 61.8%，加入标题后 73 条改变情感标签。该结果支持把 BERT 作为当前更实用的本地研究基线，但不支持把标题版或其输出直接当作项目情感事实。
+
+首次推理会从 Hugging Face 下载固定 revision 的分类器权重（约 409 MB）。它复用上面独立 CPU 环境里的 PyTorch 和 Transformers 版本；若在 RTX 50 系列显卡运行，则复用 CUDA 12.8 环境。
+
+适配器会记录每条输入的 token 数、512-token 上限以及截断数量；当前 200 条试点的标题版最大 301 token、纯评论最大 281 token，两组都没有截断。反讽和语境充分度以未建模能力保存，不会显示成模型给出的 uncertain 或“不充分”结论。
+
+推理命令使用独立模型环境，比较与评测命令使用已安装主项目依赖的 Python 3.10+ 环境。两类环境分开使用，避免把仅用于模型兼容的 Python 3.9 当作主项目运行环境。
+
+```powershell
+.venv-context-cpu\Scripts\python.exe research_context_classifier.py `
+  --title-requests research_private/pilot-200/context-with-title/requests.jsonl `
+  --comment-requests research_private/pilot-200/context-comment-only/requests.jsonl `
+  --output-dir research_private/pilot-200/weibo-classifier-paired --device cpu --threads 4
+
+python research_context_compare.py `
+  --title-predictions research_private/pilot-200/weibo-classifier-paired/title-predictions.jsonl `
+  --comment-predictions research_private/pilot-200/weibo-classifier-paired/comment-only-predictions.jsonl `
+  --reference research_private/pilot-200/codex-review-not-gold.jsonl `
+  --expected-rows 200 --output-dir research_private/pilot-200/weibo-classifier-comparison
+```
+
+模型低置信度输出的 `uncertain` 会作为弃答单独统计，不会映射成正面、中性或负面。与正式双人复核 gold 文件评测时，报告会列出弃答数和已确定预测覆盖率，分类指标只对已确定预测计算；当前 200 条试点的主观参考仍不是正式 gold。
+
+实测中，CEmotion 在相同 200 条上的 CPU 推理耗时为 141.2 秒，没有中性或反讽类别；评论-only 与标题版的主观参考一致率为 31% 和 30%。其 128-token 右截断影响 7 条超长评论：唯一源评论尾部共 505 token，每种模式分别记录丢失 505 token，两份预测文件合计 1010 次截断记录。标题预算修复避免标题挤掉未超限评论，但无法恢复本来就超过上限的评论尾部。因此保留为二分类消融基线，不作为默认分析器。
+
+同一批评论还用本机 Qwen2.5-0.5B Q4_K_M GGUF 完成了 llama.cpp 配对运行：标题和纯评论各 200 条，共耗时 750.6 秒。标题组输出中性 179 条、正面 16 条、负面 5 条；纯评论组中性 183 条、正面 16 条、负面 1 条。相对一次主观非金标参考的整体同标签数为 121/200 和 115/200，但 45 条负向参考中只有 4 条和 1 条被预测为负向；反讽标签有 124/200 和 162/200 条为 uncertain。这个分布不适合直接作为项目结论。GGUF 与 Transformers 版使用不同运行时、量化、提示词和单条/批量 JSON 协议，差异不能归因于某个单一因素。当前本机未找到 7B GGUF。
+
+`research_context_llama_cpp.py` 仅加载已有的固定 Q4_K_M 文件，检查 revision 对应的文件大小与 SHA-256，不自动下载模型。测试过的 CPU 运行时固定在 `requirements-research-llama-cpp.txt`；与其他模型环境分开安装。模型来源为 [Qwen2.5-0.5B-Instruct-GGUF 的固定 revision](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/tree/9217f5db79a29953eb74d5343926648285ec7e67)，使用其中 `qwen2.5-0.5b-instruct-q4_k_m.gguf`（约 491 MB）。
+
+```powershell
+py -3.9 -m venv .venv-gguf
+.venv-gguf\Scripts\python.exe -m pip install -r requirements-research-llama-cpp.txt
+.venv-gguf\Scripts\python.exe research_context_llama_cpp.py `
+  --title-requests research_private/pilot-200/context-with-title/requests.jsonl `
+  --comment-requests research_private/pilot-200/context-comment-only/requests.jsonl `
+  --model-file <已有的 qwen2.5-0.5b-instruct-q4_k_m.gguf 路径> `
+  --threads 4 --output-dir research_private/pilot-200/qwen-gguf-paired
+```
+
+想复现实测的标题预算策略，可在前面创建的独立 CEmotion 环境运行：
+
+```powershell
+.venv-cemotion\Scripts\python.exe research_context_cemotion_pair.py `
+  --title-requests research_private/pilot-200/context-with-title/requests.jsonl `
+  --comment-requests research_private/pilot-200/context-comment-only/requests.jsonl `
+  --cache-dir <已有 CEmotion 缓存目录> `
+  --output-dir research_private/pilot-200/cemotion-paired
+```
 
 
 ```bash

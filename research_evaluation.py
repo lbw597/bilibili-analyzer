@@ -399,12 +399,25 @@ def _model_metrics(rows: Sequence[Mapping[str, Any]], prediction_field: str,
                    *, sarcasm_field: str = "predicted_sarcasm",
                    bootstrap: int, seed: int) -> dict[str, Any]:
     sentiment_rows = [row for row in rows
-                      if row.get("source_found", True) and row.get(prediction_field)]
+                      if row.get("source_found", True)
+                      and row.get(prediction_field) not in (None, "", "uncertain")]
     sentiment_true = [row["gold_sentiment"] for row in sentiment_rows]
     sentiment_pred = [row[prediction_field] for row in sentiment_rows]
+    sentiment_abstained = sum(
+        row.get("source_found", True) and row.get(prediction_field) == "uncertain"
+        for row in rows)
     result: dict[str, Any] = {"sentiment": classification_metrics(
         sentiment_true, sentiment_pred, SENTIMENT_LABELS) if sentiment_rows
         else {"n": 0, "reason": "没有可对齐的预测"}}
+    resolved_count = len(sentiment_rows)
+    result["sentiment"].update({
+        "total": len(rows),
+        "resolved": resolved_count,
+        "abstained": sentiment_abstained,
+        "missing_or_unavailable": len(rows) - resolved_count - sentiment_abstained,
+        "coverage": resolved_count / len(rows) if rows else None,
+        "abstention_policy": "uncertain is excluded from polarity metrics and counted as abstention",
+    })
     if bootstrap and sentiment_rows:
         result["sentiment"]["bootstrap_accuracy"] = group_bootstrap(
             sentiment_rows,
@@ -412,7 +425,8 @@ def _model_metrics(rows: Sequence[Mapping[str, Any]], prediction_field: str,
                 [r["gold_sentiment"] for r in sample],
                 [r[prediction_field] for r in sample], SENTIMENT_LABELS)["accuracy"],
             iterations=bootstrap, seed=seed)
-    sarcasm_rows = [row for row in rows if row.get(sarcasm_field) in ("yes", "no")
+    sarcasm_rows = [row for row in rows if row.get("source_found", True)
+                   and row.get(sarcasm_field) in ("yes", "no")
                    and row.get("sarcasm") in ("yes", "no")]
     if sarcasm_rows:
         result["sarcasm"] = binary_metrics(
@@ -443,7 +457,8 @@ def evaluate_prediction_rows(rows: Sequence[Mapping[str, Any]], *,
     result = _model_metrics(rows, sentiment_field, sarcasm_field=sarcasm_field,
                             bootstrap=bootstrap, seed=seed)
     score_rows = [row for row in rows
-                  if row.get(sarcasm_score_field) is not None
+                  if row.get("source_found", True)
+                  and row.get(sarcasm_score_field) is not None
                   and row.get("sarcasm") in ("yes", "no")]
     if score_rows:
         try:

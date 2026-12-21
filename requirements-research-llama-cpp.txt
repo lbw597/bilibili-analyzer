@@ -1,0 +1,3 @@
+# Tested in an isolated Python 3.9 CPU-only environment.
+# Keep the tested llama.cpp Python binding version pinned.
+llama-cpp-python==0.2.90

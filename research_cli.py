@@ -206,7 +206,8 @@ def _cmd_evaluate_predictions(args: argparse.Namespace) -> int:
                    "missing_prediction_keys": [list(key) for key in missing]})
     path = _write_report(report, args.output, args.predictions)
     print(f"外部预测评测：{path}（对齐 {len(aligned)}/{len(annotations)} 条；模型 {args.model}）")
-    print(f"  sentiment macro_f1={report['sentiment']['macro_f1']}")
+    macro_f1 = report["sentiment"].get("macro_f1")
+    print(f"  sentiment macro_f1={macro_f1 if macro_f1 is not None else 'unavailable'}")
     return 0
 
 

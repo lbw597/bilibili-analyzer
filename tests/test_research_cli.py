@@ -117,6 +117,26 @@ def test_evaluate_predictions_aligns_by_triple_key_and_uses_gold(tmp_path, capsy
     assert "sentiment macro_f1=1.0" in capsys.readouterr().out
 
 
+def test_evaluate_predictions_reports_all_abstentions_without_cli_error(tmp_path, capsys):
+    annotation = _annotation("run1", 1, 11, "positive")
+    annotation_path = _write_jsonl(tmp_path / "annotations.jsonl", [annotation])
+    prediction_path = _write_jsonl(tmp_path / "predictions.jsonl",
+                                   [dict(annotation, sentiment_pred="uncertain")])
+    output = tmp_path / "metrics.json"
+
+    assert research_cli.main(["evaluate-predictions", str(annotation_path),
+                              str(prediction_path), "--sentiment-field", "sentiment_pred",
+                              "--output", str(output)]) == 0
+
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["sentiment"]["n"] == 0
+    assert report["sentiment"]["total"] == 1
+    assert report["sentiment"]["resolved"] == 0
+    assert report["sentiment"]["abstained"] == 1
+    assert report["sentiment"]["coverage"] == 0
+    assert "sentiment macro_f1=unavailable" in capsys.readouterr().out
+
+
 def test_finalize_command_writes_validated_gold_from_review_table(tmp_path, capsys):
     source = _annotation("run1", 10, 20, "")
     source["annotation_status"] = "pending"

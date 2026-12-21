@@ -124,11 +124,56 @@ def test_external_prediction_rows_include_sarcasm_pr_auc():
     assert result["sarcasm"]["pr_auc"] == pytest.approx(1.0)
 
 
+def test_external_prediction_rows_exclude_missing_source_from_sarcasm_and_score_metrics():
+    rows = [
+        {"aid": 1, "gold_sentiment": "positive", "sarcasm": "yes",
+         "predicted_sentiment": "positive", "predicted_sarcasm": "yes", "sarcasm_score": 0.9,
+         "source_found": True},
+        {"aid": 2, "gold_sentiment": "negative", "sarcasm": "no",
+         "predicted_sentiment": "negative", "predicted_sarcasm": "no", "sarcasm_score": 0.1,
+         "source_found": True},
+        {"aid": 3, "gold_sentiment": "positive", "sarcasm": "yes",
+         "predicted_sentiment": "positive", "predicted_sarcasm": "no", "sarcasm_score": 0.0,
+         "source_found": False},
+    ]
+
+    result = evaluation.evaluate_prediction_rows(rows)
+
+    assert result["sentiment"]["total"] == 3
+    assert result["sentiment"]["resolved"] == 2
+    assert result["sentiment"]["missing_or_unavailable"] == 1
+    assert result["sentiment"]["coverage"] == pytest.approx(2 / 3)
+    assert result["sarcasm"]["n"] == 2
+    assert result["sarcasm"]["score_n"] == 2
+    assert result["sarcasm"]["pr_auc"] == pytest.approx(1.0)
+
+
 def test_external_prediction_rows_require_prediction_schema():
     with pytest.raises(evaluation.EvaluationError, match="缺少字段"):
         evaluation.evaluate_prediction_rows([{"aid": 1, "gold_sentiment": "positive", "sarcasm": "no"}])
     with pytest.raises(evaluation.EvaluationError, match="positive"):
         evaluation.binary_metrics(["yes"], ["yes"], positive="maybe")
+
+
+def test_external_prediction_uncertain_is_abstention_not_a_polarity():
+    rows = [
+        {"aid": 1, "gold_sentiment": "positive", "sarcasm": "no",
+         "sentiment_pred": "positive"},
+        {"aid": 2, "gold_sentiment": "negative", "sarcasm": "no",
+         "sentiment_pred": "uncertain"},
+        {"aid": 3, "gold_sentiment": "neutral", "sarcasm": "yes",
+         "sentiment_pred": "negative"},
+    ]
+
+    result = evaluation.evaluate_prediction_rows(rows, sentiment_field="sentiment_pred")
+
+    assert result["sentiment"]["n"] == 2
+    assert result["sentiment"]["accuracy"] == pytest.approx(0.5)
+    assert result["sentiment"]["total"] == 3
+    assert result["sentiment"]["resolved"] == 2
+    assert result["sentiment"]["abstained"] == 1
+    assert result["sentiment"]["missing_or_unavailable"] == 0
+    assert result["sentiment"]["coverage"] == pytest.approx(2 / 3)
 
 
 def test_align_and_evaluate_dictionary_and_cached_llm(tmp_path):
