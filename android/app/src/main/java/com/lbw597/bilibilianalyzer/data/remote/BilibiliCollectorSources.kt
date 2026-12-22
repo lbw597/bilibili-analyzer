@@ -303,6 +303,9 @@ private fun JsonObject.optionalArray(key: String): JsonArray? = when (val value 
 
 private fun JsonObject.optionalLong(key: String): Long? = (this[key] as? JsonPrimitive)?.longOrNull
 
+private fun JsonObject.requiredLong(key: String, path: String): Long = optionalLong(key)
+    ?: throw BilibiliApiException(BilibiliFailureKind.MALFORMED_RESPONSE, "Bilibili $path is missing $key")
+
 private fun JsonObject.optionalBoolean(key: String): Boolean? = (this[key] as? JsonPrimitive)?.booleanOrNull
 
 private fun JsonObject.string(key: String): String = (this[key] as? JsonPrimitive)?.contentOrNull.orEmpty()

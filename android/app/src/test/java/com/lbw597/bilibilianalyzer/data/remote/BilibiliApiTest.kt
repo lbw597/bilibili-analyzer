@@ -8,6 +8,16 @@ import org.junit.Test
 
 class BilibiliApiTest {
     @Test
+    fun apiPathAllowsBinaryEndpointSuffixButRejectsTraversalAndUrlSyntax() {
+        assertTrue(isAllowedBilibiliApiPath("/x/v2/dm/web/seg.so"))
+        assertTrue(isAllowedBilibiliApiPath("/x/web-interface/popular/series/one"))
+        assertFalse(isAllowedBilibiliApiPath("/x/../admin"))
+        assertFalse(isAllowedBilibiliApiPath("//other.example/path"))
+        assertFalse(isAllowedBilibiliApiPath("/path?query=1"))
+        assertFalse(isAllowedBilibiliApiPath("https://other.example/path"))
+    }
+
+    @Test
     fun mapsWeeklySeriesFields() {
         val series = BilibiliJsonMapper.parseWeeklySeries(
             """{"code":0,"data":{"list":[{"number":389,"name":"第389期","subject":"本周精选"}]}}""",

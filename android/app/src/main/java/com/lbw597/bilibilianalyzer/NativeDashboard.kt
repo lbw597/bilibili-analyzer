@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -55,15 +56,19 @@ import androidx.lifecycle.Observer
 import androidx.work.WorkInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
+import kotlin.coroutines.coroutineContext
 
 private enum class NativeCollectionMode(val wireName: String) { TIME("time"), MAXIMIZED("maximized"), FULL("full") }
 
 private fun createBilibiliApi(session: String): BilibiliApi = BilibiliApi(
     session.takeIf { it.isNotBlank() }?.let(SessdataNormalizer::normalize),
 )
+
+private val nativeBvidPattern = Regex("^BV[A-Za-z0-9]{1,32}$")
 
 class NativeActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -88,7 +93,8 @@ fun NativeDashboard(activity: ComponentActivity) {
     var session by remember { mutableStateOf("") }
     var loginStatus by remember { mutableStateOf("尚未检查登录") }
     var status by remember { mutableStateOf<String?>(null) }
-    var busy by remember { mutableStateOf(false) }
+    var operationBusy by remember { mutableStateOf(false) }
+    var restoring by remember { mutableStateOf(true) }
     var series by remember { mutableStateOf<List<WeeklySeries>>(emptyList()) }
     var selectedSeries by remember { mutableStateOf<WeeklySeries?>(null) }
     var videos by remember { mutableStateOf<List<WeeklyVideo>>(emptyList()) }
@@ -99,10 +105,15 @@ fun NativeDashboard(activity: ComponentActivity) {
     var exportBytes by remember { mutableStateOf<ByteArray?>(null) }
     val jobPreferences = remember { context.getSharedPreferences("native_collection", android.content.Context.MODE_PRIVATE) }
     var activeWorkId by remember { mutableStateOf(jobPreferences.getString("active_work_id", null)) }
+    val busy = operationBusy || restoring || activeWorkId != null
 
     DisposableEffect(activity, activeWorkId) {
         val parsedId = runCatching { activeWorkId?.let(UUID::fromString) }.getOrNull()
         if (parsedId == null) {
+            if (activeWorkId != null) {
+                jobPreferences.edit().remove("active_work_id").apply()
+                activeWorkId = null
+            }
             onDispose { }
         } else {
             val liveData = NativeCollectionJobs.observe(context, parsedId)
@@ -110,7 +121,6 @@ fun NativeDashboard(activity: ComponentActivity) {
                 if (info == null) return@Observer
                 val running = info.state == WorkInfo.State.ENQUEUED || info.state == WorkInfo.State.RUNNING ||
                     info.state == WorkInfo.State.BLOCKED
-                busy = running
                 val completed = info.progress.getInt("completed_videos", 0)
                 val planned = info.progress.getInt("planned_videos", 0)
                 val stage = info.progress.getString("stage_code").orEmpty()
@@ -123,7 +133,9 @@ fun NativeDashboard(activity: ComponentActivity) {
                                 .onSuccess { currentReport = it; selectedAid = null }
                                 .onFailure { status = "报告不可用：" + safeFailure(it) }
                         }
-                        history = withContext(Dispatchers.IO) { reports.list() }
+                        try { history = withContext(Dispatchers.IO) { reports.list() } }
+                        catch (error: CancellationException) { throw error }
+                        catch (error: Exception) { status = "报告历史不可用：" + safeFailure(error) }
                     }
                     val failure = info.outputData.getString(NativeCollectionJobs.OUTPUT_FAILURE)
                     status = when {
@@ -132,6 +144,7 @@ fun NativeDashboard(activity: ComponentActivity) {
                         failure != null -> "后台任务结束：" + failure + " · 完成 " + completed + "/" + planned
                         else -> "后台任务结束：" + info.state.name
                     }
+                    operationBusy = false
                     jobPreferences.edit().remove("active_work_id").apply()
                     activeWorkId = null
                 }
@@ -142,8 +155,8 @@ fun NativeDashboard(activity: ComponentActivity) {
     }
 
     val importReport = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) scope.launch {
-            busy = true
+        if (uri != null && !busy) scope.launch {
+            operationBusy = true
             try {
                 val bytes = withContext(Dispatchers.IO) {
                     val input = context.contentResolver.openInputStream(uri) ?: error("无法打开所选文件")
@@ -152,6 +165,7 @@ fun NativeDashboard(activity: ComponentActivity) {
                         val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
                         var total = 0
                         while (true) {
+                            coroutineContext.ensureActive()
                             val read = stream.read(buffer)
                             if (read < 0) break
                             total += read
@@ -169,7 +183,7 @@ fun NativeDashboard(activity: ComponentActivity) {
             } catch (error: Throwable) {
                 if (error is CancellationException) throw error
                 status = "导入失败：" + safeFailure(error)
-            } finally { busy = false }
+            } finally { operationBusy = false }
         }
     }
     val createExport = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
@@ -177,6 +191,7 @@ fun NativeDashboard(activity: ComponentActivity) {
         exportBytes = null
         if (uri != null && payload != null) {
             scope.launch {
+                operationBusy = true
                 try {
                     withContext(Dispatchers.IO) {
                         context.contentResolver.openOutputStream(uri, "wt")?.use { it.write(payload) }
@@ -184,22 +199,30 @@ fun NativeDashboard(activity: ComponentActivity) {
                     }
                     status = "报告 JSON 已导出"
                 } catch (error: Throwable) {
+                    if (error is CancellationException) throw error
                     status = "导出失败：" + safeFailure(error)
-                }
+                } finally { operationBusy = false }
             }
         }
     }
 
     LaunchedEffect(Unit) {
-        val restored = withContext(Dispatchers.IO) {
+        try {
+            val restored = withContext(Dispatchers.IO) {
             val token = runCatching { credentials.load() }.getOrNull().orEmpty()
             val rows = runCatching { reports.list() }.getOrDefault(emptyList())
             val latest = rows.lastOrNull()?.let { row -> runCatching { reports.load(row.storageKey) }.getOrNull() }
             Triple(token, rows, latest)
         }
-        session = restored.first
-        history = restored.second
-        currentReport = restored.third
+            session = restored.first
+            history = restored.second
+            currentReport = restored.third
+        } finally { restoring = false }
+    }
+
+    BackHandler(enabled = selectedAid != null || currentReport != null) {
+        if (selectedAid != null) selectedAid = null
+        else { currentReport = null; status = null }
     }
 
     val selectedVideo = currentReport?.videos?.firstOrNull { it.aid == selectedAid }
@@ -236,32 +259,32 @@ fun NativeDashboard(activity: ComponentActivity) {
             onSessionChanged = { session = it },
             onSaveSession = {
                 scope.launch {
-                    busy = true
+                    operationBusy = true
                     val result = withContext(Dispatchers.IO) { runCatching { credentials.save(session) } }
-                    busy = false
+                    operationBusy = false
                     loginStatus = if (result.isSuccess) "SESSDATA 已加密保存" else "SESSDATA 无效或保存失败"
                 }
             },
             onClearSession = {
                 scope.launch {
-                    busy = true
+                    operationBusy = true
                     val result = withContext(Dispatchers.IO) { runCatching { credentials.clear() } }
-                    busy = false
+                    operationBusy = false
                     if (result.isSuccess) { session = ""; loginStatus = "已退出并清除本机 SESSDATA" }
                     else loginStatus = "无法清除本机凭证"
                 }
             },
             onCheckLogin = {
                 scope.launch {
-                    busy = true
+                    operationBusy = true
                     val result = withContext(Dispatchers.IO) { runCatching { createBilibiliApi(session).checkLogin() } }
-                    busy = false
+                    operationBusy = false
                     loginStatus = result.fold({ loginLabel(it) }, { safeFailure(it) })
                 }
             },
             onFetchSeries = {
                 scope.launch {
-                    busy = true
+                    operationBusy = true
                     status = "正在读取每周必看…"
                     try {
                         val result = withContext(Dispatchers.IO) { createBilibiliApi(session).fetchWeeklySeries() }
@@ -275,12 +298,12 @@ fun NativeDashboard(activity: ComponentActivity) {
                     } catch (error: Throwable) {
                         if (error is CancellationException) throw error
                         status = safeFailure(error)
-                    } finally { busy = false }
+                    } finally { operationBusy = false }
                 }
             },
             onSelectSeries = { chosen ->
                 scope.launch {
-                    busy = true
+                    operationBusy = true
                     selectedSeries = chosen
                     try {
                         videos = withContext(Dispatchers.IO) { createBilibiliApi(session).fetchWeeklyVideos(chosen.number) }
@@ -288,7 +311,7 @@ fun NativeDashboard(activity: ComponentActivity) {
                     } catch (error: Throwable) {
                         if (error is CancellationException) throw error
                         status = safeFailure(error)
-                    } finally { busy = false }
+                    } finally { operationBusy = false }
                 }
             },
             onAidOrBvidChanged = { aidOrBvid = it.take(40) },
@@ -296,12 +319,18 @@ fun NativeDashboard(activity: ComponentActivity) {
                 scope.launch {
                     val raw = aidOrBvid.trim()
                     if (raw.isEmpty()) { status = "请输入视频 aid 或 BV 号"; return@launch }
-                    busy = true
+                    operationBusy = true
                     try {
                         val detail = withContext(Dispatchers.IO) {
                             val api = createBilibiliApi(session)
-                            if (raw.startsWith("BV", true)) api.fetchVideoDetails(bvid = "BV" + raw.drop(2))
-                            else api.fetchVideoDetails(aid = raw.toLongOrNull() ?: error("aid 格式无效"))
+                            if (raw.startsWith("BV", true)) {
+                                val bvid = "BV" + raw.drop(2)
+                                require(nativeBvidPattern.matches(bvid)) { "BV 号格式无效" }
+                                api.fetchVideoDetails(bvid = bvid)
+                            } else {
+                                val aid = raw.toLongOrNull()?.takeIf { it > 0 } ?: error("aid 格式无效")
+                                api.fetchVideoDetails(aid = aid)
+                            }
                         }
                         videos = listOf(WeeklyVideo(
                             detail.aid, detail.bvid, detail.pages.firstOrNull()?.cid ?: 0, detail.title,
@@ -315,25 +344,30 @@ fun NativeDashboard(activity: ComponentActivity) {
                     } catch (error: Throwable) {
                         if (error is CancellationException) throw error
                         status = safeFailure(error)
-                    } finally { busy = false }
+                    } finally { operationBusy = false }
                 }
             },
             onModeChanged = { mode = it },
             onMaxVideosChanged = { maxVideos = it.filter(Char::isDigit).take(3) },
             onCollect = {
                 if (videos.isEmpty()) { status = "请先载入周榜或指定视频"; return@NativeHome }
+                val requested = maxVideos.toIntOrNull()
+                if (requested == null || requested !in 1..200) {
+                    status = "最多视频数必须是 1–200 的整数"
+                    return@NativeHome
+                }
                 try {
                     val directAid = if (selectedSeries == null && videos.size == 1) videos.single().aid else null
                     val id = NativeCollectionJobs.schedule(
                         context = context,
                         seriesNumber = selectedSeries?.number,
-                        maxVideos = maxVideos.toIntOrNull()?.coerceIn(1, 200) ?: 1,
+                        maxVideos = requested,
                         strategy = NativeCommentStrategy.valueOf(mode.name),
                         directAid = directAid,
                     )
                     activeWorkId = id.toString()
                     jobPreferences.edit().putString("active_work_id", id.toString()).apply()
-                    busy = true
+                    operationBusy = true
                     status = "后台采集已排队；任务状态会在重启后恢复"
                 } catch (error: Throwable) { status = "无法启动后台采集：" + safeFailure(error) }
             },
@@ -342,21 +376,21 @@ fun NativeDashboard(activity: ComponentActivity) {
             },
             onOpenHistory = { entry ->
                 scope.launch {
-                    busy = true
+                    operationBusy = true
                     try { currentReport = withContext(Dispatchers.IO) { reports.load(entry.storageKey) }; status = "从本机报告库打开" }
                     catch (error: Throwable) { status = safeFailure(error) }
-                    finally { busy = false }
+                    finally { operationBusy = false }
                 }
             },
             onDeleteHistory = { entry ->
                 scope.launch {
-                    busy = true
+                    operationBusy = true
                     try {
                         withContext(Dispatchers.IO) { reports.delete(entry.storageKey) }
                         history = withContext(Dispatchers.IO) { reports.list() }
                         status = "本机报告已删除"
                     } catch (error: Throwable) { status = safeFailure(error) }
-                    finally { busy = false }
+                    finally { operationBusy = false }
                 }
             },
             onImport = { importReport.launch(arrayOf("application/json")) },
@@ -454,7 +488,9 @@ private fun NativeHome(
                 OutlinedTextField(value = maxVideos, onValueChange = onMaxVideosChanged,
                     label = { Text("最多视频数（1–200）") }, enabled = !busy, singleLine = true)
                 Button(onClick = onCollect, enabled = !busy) { Text("开始采集、分析并保存") }
-                if (activeWorkId != null) Button(onClick = onCancelCollection) { Text("取消后台任务") }
+            }
+            if (activeWorkId != null) {
+                Button(onClick = onCancelCollection) { Text("取消后台任务") }
             }
             items(videos, key = { "video-" + it.aid }) { item ->
                 Card(Modifier.fillMaxWidth()) {

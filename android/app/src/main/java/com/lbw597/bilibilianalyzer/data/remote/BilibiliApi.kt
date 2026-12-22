@@ -28,6 +28,9 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+internal fun isAllowedBilibiliApiPath(path: String): Boolean =
+    path.matches(Regex("^/[A-Za-z0-9_./-]+$")) && path.split('/').none { it == "." || it == ".." }
+
 data class WeeklySeries(
     val number: Long,
     val name: String,
@@ -126,7 +129,7 @@ internal class OkHttpBilibiliApiTransport(
         query: Map<String, String>,
         cookieHeader: String?,
     ): BilibiliHttpResponse {
-        if (!path.matches(Regex("^/[A-Za-z0-9_/-]+$"))) {
+        if (!isAllowedBilibiliApiPath(path)) {
             throw BilibiliApiException(BilibiliFailureKind.MALFORMED_RESPONSE, "Invalid API path")
         }
         val url = API_BASE.newBuilder()
@@ -219,7 +222,7 @@ internal class OkHttpBilibiliApiTransport(
         query: Map<String, String>,
         cookieHeader: String?,
     ): BilibiliBinaryHttpResponse {
-        if (!path.matches(Regex("^/[A-Za-z0-9_/-]+$"))) {
+        if (!isAllowedBilibiliApiPath(path)) {
             throw BilibiliApiException(BilibiliFailureKind.MALFORMED_RESPONSE, "Invalid API path")
         }
         val url = API_BASE.newBuilder()
@@ -552,9 +555,9 @@ class BilibiliApi internal constructor(
     }
 
     private fun classifyApiCode(code: Long): BilibiliFailureKind = when (code) {
-        WBI_INVALID_CODE, 429, -412 -> BilibiliFailureKind.RATE_LIMITED
-        -101, -102, -111, -400, -401 -> BilibiliFailureKind.AUTHENTICATION
-        -404, 12002, 12061 -> BilibiliFailureKind.NOT_FOUND
+        WBI_INVALID_CODE, 429L, -412L -> BilibiliFailureKind.RATE_LIMITED
+        -101L, -102L, -111L, -400L, -401L -> BilibiliFailureKind.AUTHENTICATION
+        -404L, 12002L, 12061L -> BilibiliFailureKind.NOT_FOUND
         else -> BilibiliFailureKind.REMOTE
     }
 
