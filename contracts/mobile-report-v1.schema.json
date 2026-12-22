@@ -327,7 +327,45 @@
           "minimum": 0,
           "maximum": 1
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "method": {"const": "unavailable"}
+            },
+            "required": ["method"]
+          },
+          "then": {
+            "properties": {
+              "context": {"const": "unknown"},
+              "counts": {
+                "properties": {
+                  "positive": {"const": 0},
+                  "neutral": {"const": 0},
+                  "negative": {"const": 0}
+                }
+              },
+              "classified_comments": {"const": 0},
+              "abstained_comments": {"const": 0},
+              "coverage_ratio": {"const": 0}
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {"const": "dictionary"}
+            },
+            "required": ["method"]
+          },
+          "then": {
+            "properties": {
+              "abstained_comments": {"const": 0}
+            }
+          }
+        }
+      ]
     },
     "quote": {
       "type": "object",

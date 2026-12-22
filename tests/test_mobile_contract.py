@@ -140,6 +140,10 @@ def test_synthetic_report_has_private_fields_removed_and_counts_reconcile():
     lambda report: report["videos"][0].update(local_path="C:/private/run"),
     lambda report: report["videos"][0].update(bilibili_url="https://example.invalid/video"),
     lambda report: report["videos"][0]["sentiment"].update(unprocessed_comments=-1),
+    lambda report: report["videos"][0]["sentiment"].update(
+        method="unavailable", context="unknown", counts={"positive": 1, "neutral": 2, "negative": 1},
+        classified_comments=4, unprocessed_comments=0, coverage_ratio=1,
+    ),
 ])
 def test_schema_rejects_unknown_version_extra_private_url_and_invalid_counts(contract, mutate):
     _, validator = contract
