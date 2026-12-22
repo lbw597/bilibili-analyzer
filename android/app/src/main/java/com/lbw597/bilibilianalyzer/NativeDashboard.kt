@@ -475,6 +475,9 @@ private fun NativeHome(
                 }
             }
         }
+        if (activeWorkId != null) {
+            item { Button(onClick = onCancelCollection) { Text("取消后台任务") } }
+        }
         if (videos.isNotEmpty()) {
             item {
                 Text("采集模式", style = MaterialTheme.typography.titleMedium)
@@ -488,9 +491,6 @@ private fun NativeHome(
                 OutlinedTextField(value = maxVideos, onValueChange = onMaxVideosChanged,
                     label = { Text("最多视频数（1–200）") }, enabled = !busy, singleLine = true)
                 Button(onClick = onCollect, enabled = !busy) { Text("开始采集、分析并保存") }
-            }
-            if (activeWorkId != null) {
-                Button(onClick = onCancelCollection) { Text("取消后台任务") }
             }
             items(videos, key = { "video-" + it.aid }) { item ->
                 Card(Modifier.fillMaxWidth()) {
