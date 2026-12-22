@@ -44,11 +44,11 @@ object MobileReportDecoder {
             }
         }
         val source = root.requiredObject("source", SOURCE_KEYS)
-        source.requiredString("run_id", maxCodePoints = 96).also {
+        val runId = source.requiredString("run_id", maxCodePoints = 96).also {
             if (!runIdPattern.matches(it)) fail("Invalid source.run_id")
         }
-        source.nullableString("generated_at_raw", maxCodePoints = 80)
-        source.nullableString("timezone", maxCodePoints = 128)?.also {
+        val generatedAtRaw = source.nullableString("generated_at_raw", maxCodePoints = 80)
+        val sourceTimezone = source.nullableString("timezone", maxCodePoints = 128)?.also {
             if (it.isEmpty()) fail("source.timezone cannot be empty")
         }
         val series = source.requiredObject("series", SERIES_KEYS)
@@ -67,7 +67,20 @@ object MobileReportDecoder {
         if (rawVideos.size > MAX_VIDEOS) fail("More than 2000 videos")
         val videos = rawVideos.mapIndexed { index, raw -> parseVideo(raw, index) }
         validateTotals(summary, videos)
-        return MobileReport(reportId, exportedAt, seriesNumber, seriesName, status, completed, planned, summary, videos)
+        return MobileReport(
+            reportId = reportId,
+            exportedAt = exportedAt,
+            sourceRunId = runId,
+            generatedAtRaw = generatedAtRaw,
+            sourceTimezone = sourceTimezone,
+            seriesNumber = seriesNumber,
+            seriesName = seriesName,
+            collectorStatus = status,
+            completedVideos = completed,
+            plannedVideos = planned,
+            summary = summary,
+            videos = videos,
+        )
     }
 
     private fun parseSummary(obj: Map<String, Any?>): ReportSummary = ReportSummary(

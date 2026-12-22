@@ -1,0 +1,568 @@
+package com.lbw597.bilibilianalyzer
+
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Divider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import com.lbw597.bilibilianalyzer.data.remote.BilibiliApi
+import com.lbw597.bilibilianalyzer.data.remote.BilibiliApiException
+import com.lbw597.bilibilianalyzer.data.remote.BilibiliLoginStatus
+import com.lbw597.bilibilianalyzer.data.remote.WeeklySeries
+import com.lbw597.bilibilianalyzer.data.remote.WeeklyVideo
+import com.lbw597.bilibilianalyzer.data.security.SessionCredentialStore
+import com.lbw597.bilibilianalyzer.data.security.SessdataNormalizer
+import com.lbw597.bilibilianalyzer.data.store.MobileReportStore
+import com.lbw597.bilibilianalyzer.data.store.StoredMobileReport
+import com.lbw597.bilibilianalyzer.data.jobs.NativeCollectionJobs
+import com.lbw597.bilibilianalyzer.data.jobs.NativeCommentStrategy
+import androidx.lifecycle.Observer
+import androidx.work.WorkInfo
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.UUID
+
+private enum class NativeCollectionMode(val wireName: String) { TIME("time"), MAXIMIZED("maximized"), FULL("full") }
+
+private fun createBilibiliApi(session: String): BilibiliApi = BilibiliApi(
+    session.takeIf { it.isNotBlank() }?.let(SessdataNormalizer::normalize),
+)
+
+class NativeActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            MaterialTheme {
+                Surface(Modifier.fillMaxSize()) { NativeDashboard(this) }
+            }
+        }
+    }
+}
+
+/** Native collection, encrypted session setup, persistent report history and offline report viewer. */
+@Composable
+fun NativeDashboard(activity: ComponentActivity) {
+    val context = LocalContext.current.applicationContext
+    val scope = rememberCoroutineScope()
+    val credentials = remember { SessionCredentialStore(context.filesDir.resolve("secure")) }
+    val reports = remember { MobileReportStore(context.filesDir.resolve("mobile-reports")) }
+    var currentReport by remember { mutableStateOf<MobileReport?>(null) }
+    var selectedAid by remember { mutableStateOf<String?>(null) }
+    var session by remember { mutableStateOf("") }
+    var loginStatus by remember { mutableStateOf("尚未检查登录") }
+    var status by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var series by remember { mutableStateOf<List<WeeklySeries>>(emptyList()) }
+    var selectedSeries by remember { mutableStateOf<WeeklySeries?>(null) }
+    var videos by remember { mutableStateOf<List<WeeklyVideo>>(emptyList()) }
+    var history by remember { mutableStateOf<List<StoredMobileReport>>(emptyList()) }
+    var aidOrBvid by remember { mutableStateOf("") }
+    var maxVideos by remember { mutableStateOf("5") }
+    var mode by remember { mutableStateOf(NativeCollectionMode.MAXIMIZED) }
+    var exportBytes by remember { mutableStateOf<ByteArray?>(null) }
+    val jobPreferences = remember { context.getSharedPreferences("native_collection", android.content.Context.MODE_PRIVATE) }
+    var activeWorkId by remember { mutableStateOf(jobPreferences.getString("active_work_id", null)) }
+
+    DisposableEffect(activity, activeWorkId) {
+        val parsedId = runCatching { activeWorkId?.let(UUID::fromString) }.getOrNull()
+        if (parsedId == null) {
+            onDispose { }
+        } else {
+            val liveData = NativeCollectionJobs.observe(context, parsedId)
+            val observer = Observer<WorkInfo?> { info ->
+                if (info == null) return@Observer
+                val running = info.state == WorkInfo.State.ENQUEUED || info.state == WorkInfo.State.RUNNING ||
+                    info.state == WorkInfo.State.BLOCKED
+                busy = running
+                val completed = info.progress.getInt("completed_videos", 0)
+                val planned = info.progress.getInt("planned_videos", 0)
+                val stage = info.progress.getString("stage_code").orEmpty()
+                if (running) status = if (planned > 0) "后台采集 " + completed + "/" + planned + " · " + stage else "后台任务准备中"
+                if (info.state.isFinished) {
+                    val storageKey = info.outputData.getString(NativeCollectionJobs.OUTPUT_REPORT_STORAGE_KEY)
+                    scope.launch {
+                        if (storageKey != null) {
+                            runCatching { withContext(Dispatchers.IO) { reports.load(storageKey) } }
+                                .onSuccess { currentReport = it; selectedAid = null }
+                                .onFailure { status = "报告不可用：" + safeFailure(it) }
+                        }
+                        history = withContext(Dispatchers.IO) { reports.list() }
+                    }
+                    val failure = info.outputData.getString(NativeCollectionJobs.OUTPUT_FAILURE)
+                    status = when {
+                        info.state == WorkInfo.State.SUCCEEDED -> "后台采集、分析并保存完成"
+                        info.state == WorkInfo.State.CANCELLED -> "后台采集已取消；已完成部分已尝试保存"
+                        failure != null -> "后台任务结束：" + failure + " · 完成 " + completed + "/" + planned
+                        else -> "后台任务结束：" + info.state.name
+                    }
+                    jobPreferences.edit().remove("active_work_id").apply()
+                    activeWorkId = null
+                }
+            }
+            liveData.observe(activity, observer)
+            onDispose { liveData.removeObserver(observer) }
+        }
+    }
+
+    val importReport = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) scope.launch {
+            busy = true
+            try {
+                val bytes = withContext(Dispatchers.IO) {
+                    val input = context.contentResolver.openInputStream(uri) ?: error("无法打开所选文件")
+                    input.use { stream ->
+                        val output = java.io.ByteArrayOutputStream()
+                        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                        var total = 0
+                        while (true) {
+                            val read = stream.read(buffer)
+                            if (read < 0) break
+                            total += read
+                            if (total > MobileReportDecoder.MAX_BYTES) throw MobileReportFormatException("文件超过 8 MiB")
+                            output.write(buffer, 0, read)
+                        }
+                        output.toByteArray()
+                    }
+                }
+                val stored = withContext(Dispatchers.IO) { reports.save(bytes) }
+                currentReport = withContext(Dispatchers.IO) { reports.load(stored.storageKey) }
+                history = withContext(Dispatchers.IO) { reports.list() }
+                selectedAid = null
+                status = "报告已导入并保存到本机"
+            } catch (error: Throwable) {
+                if (error is CancellationException) throw error
+                status = "导入失败：" + safeFailure(error)
+            } finally { busy = false }
+        }
+    }
+    val createExport = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        val payload = exportBytes
+        exportBytes = null
+        if (uri != null && payload != null) {
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openOutputStream(uri, "wt")?.use { it.write(payload) }
+                            ?: error("无法创建输出文件")
+                    }
+                    status = "报告 JSON 已导出"
+                } catch (error: Throwable) {
+                    status = "导出失败：" + safeFailure(error)
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        val restored = withContext(Dispatchers.IO) {
+            val token = runCatching { credentials.load() }.getOrNull().orEmpty()
+            val rows = runCatching { reports.list() }.getOrDefault(emptyList())
+            val latest = rows.lastOrNull()?.let { row -> runCatching { reports.load(row.storageKey) }.getOrNull() }
+            Triple(token, rows, latest)
+        }
+        session = restored.first
+        history = restored.second
+        currentReport = restored.third
+    }
+
+    val selectedVideo = currentReport?.videos?.firstOrNull { it.aid == selectedAid }
+    when {
+        selectedVideo != null -> VideoDetail(video = selectedVideo, onBack = { selectedAid = null })
+        currentReport != null -> NativeReportScreen(
+            report = currentReport!!,
+            busy = busy,
+            status = status,
+            onBack = { currentReport = null; status = null },
+            onExport = {
+                try {
+                    exportBytes = MobileReportEncoder.encode(currentReport!!)
+                    createExport.launch("mobile-report-v1.json")
+                } catch (error: Throwable) {
+                    status = "导出失败：" + safeFailure(error)
+                }
+            },
+            onSelectVideo = { selectedAid = it.aid },
+        )
+        else -> NativeHome(
+            busy = busy,
+            status = status,
+            session = session,
+            loginStatus = loginStatus,
+            series = series,
+            selectedSeries = selectedSeries,
+            videos = videos,
+            history = history,
+            aidOrBvid = aidOrBvid,
+            maxVideos = maxVideos,
+            mode = mode,
+            activeWorkId = activeWorkId,
+            onSessionChanged = { session = it },
+            onSaveSession = {
+                scope.launch {
+                    busy = true
+                    val result = withContext(Dispatchers.IO) { runCatching { credentials.save(session) } }
+                    busy = false
+                    loginStatus = if (result.isSuccess) "SESSDATA 已加密保存" else "SESSDATA 无效或保存失败"
+                }
+            },
+            onClearSession = {
+                scope.launch {
+                    busy = true
+                    val result = withContext(Dispatchers.IO) { runCatching { credentials.clear() } }
+                    busy = false
+                    if (result.isSuccess) { session = ""; loginStatus = "已退出并清除本机 SESSDATA" }
+                    else loginStatus = "无法清除本机凭证"
+                }
+            },
+            onCheckLogin = {
+                scope.launch {
+                    busy = true
+                    val result = withContext(Dispatchers.IO) { runCatching { createBilibiliApi(session).checkLogin() } }
+                    busy = false
+                    loginStatus = result.fold({ loginLabel(it) }, { safeFailure(it) })
+                }
+            },
+            onFetchSeries = {
+                scope.launch {
+                    busy = true
+                    status = "正在读取每周必看…"
+                    try {
+                        val result = withContext(Dispatchers.IO) { createBilibiliApi(session).fetchWeeklySeries() }
+                        series = result
+                        val latest = result.maxByOrNull { it.number }
+                        selectedSeries = latest
+                        videos = if (latest == null) emptyList() else withContext(Dispatchers.IO) {
+                            createBilibiliApi(session).fetchWeeklyVideos(latest.number)
+                        }
+                        status = "已读取 " + result.size + " 期"
+                    } catch (error: Throwable) {
+                        if (error is CancellationException) throw error
+                        status = safeFailure(error)
+                    } finally { busy = false }
+                }
+            },
+            onSelectSeries = { chosen ->
+                scope.launch {
+                    busy = true
+                    selectedSeries = chosen
+                    try {
+                        videos = withContext(Dispatchers.IO) { createBilibiliApi(session).fetchWeeklyVideos(chosen.number) }
+                        status = "第 " + chosen.number + " 期：" + videos.size + " 个视频"
+                    } catch (error: Throwable) {
+                        if (error is CancellationException) throw error
+                        status = safeFailure(error)
+                    } finally { busy = false }
+                }
+            },
+            onAidOrBvidChanged = { aidOrBvid = it.take(40) },
+            onLoadVideo = {
+                scope.launch {
+                    val raw = aidOrBvid.trim()
+                    if (raw.isEmpty()) { status = "请输入视频 aid 或 BV 号"; return@launch }
+                    busy = true
+                    try {
+                        val detail = withContext(Dispatchers.IO) {
+                            val api = createBilibiliApi(session)
+                            if (raw.startsWith("BV", true)) api.fetchVideoDetails(bvid = "BV" + raw.drop(2))
+                            else api.fetchVideoDetails(aid = raw.toLongOrNull() ?: error("aid 格式无效"))
+                        }
+                        videos = listOf(WeeklyVideo(
+                            detail.aid, detail.bvid, detail.pages.firstOrNull()?.cid ?: 0, detail.title,
+                            detail.ownerName, detail.ownerMid, detail.views, detail.danmaku, detail.replies,
+                            detail.favorites, detail.coins, detail.shares, detail.likes, detail.durationSeconds,
+                            detail.coverUrl, detail.publishedAtEpochSeconds,
+                        ))
+                        selectedSeries = null
+                        maxVideos = "1"
+                        status = "已载入指定视频"
+                    } catch (error: Throwable) {
+                        if (error is CancellationException) throw error
+                        status = safeFailure(error)
+                    } finally { busy = false }
+                }
+            },
+            onModeChanged = { mode = it },
+            onMaxVideosChanged = { maxVideos = it.filter(Char::isDigit).take(3) },
+            onCollect = {
+                if (videos.isEmpty()) { status = "请先载入周榜或指定视频"; return@NativeHome }
+                try {
+                    val directAid = if (selectedSeries == null && videos.size == 1) videos.single().aid else null
+                    val id = NativeCollectionJobs.schedule(
+                        context = context,
+                        seriesNumber = selectedSeries?.number,
+                        maxVideos = maxVideos.toIntOrNull()?.coerceIn(1, 200) ?: 1,
+                        strategy = NativeCommentStrategy.valueOf(mode.name),
+                        directAid = directAid,
+                    )
+                    activeWorkId = id.toString()
+                    jobPreferences.edit().putString("active_work_id", id.toString()).apply()
+                    busy = true
+                    status = "后台采集已排队；任务状态会在重启后恢复"
+                } catch (error: Throwable) { status = "无法启动后台采集：" + safeFailure(error) }
+            },
+            onCancelCollection = {
+                activeWorkId?.let { raw -> runCatching { UUID.fromString(raw) }.getOrNull()?.let { NativeCollectionJobs.cancel(context, it) } }
+            },
+            onOpenHistory = { entry ->
+                scope.launch {
+                    busy = true
+                    try { currentReport = withContext(Dispatchers.IO) { reports.load(entry.storageKey) }; status = "从本机报告库打开" }
+                    catch (error: Throwable) { status = safeFailure(error) }
+                    finally { busy = false }
+                }
+            },
+            onDeleteHistory = { entry ->
+                scope.launch {
+                    busy = true
+                    try {
+                        withContext(Dispatchers.IO) { reports.delete(entry.storageKey) }
+                        history = withContext(Dispatchers.IO) { reports.list() }
+                        status = "本机报告已删除"
+                    } catch (error: Throwable) { status = safeFailure(error) }
+                    finally { busy = false }
+                }
+            },
+            onImport = { importReport.launch(arrayOf("application/json")) },
+        )
+    }
+}
+
+@Composable
+private fun NativeHome(
+    busy: Boolean,
+    status: String?,
+    session: String,
+    loginStatus: String,
+    series: List<WeeklySeries>,
+    selectedSeries: WeeklySeries?,
+    videos: List<WeeklyVideo>,
+    history: List<StoredMobileReport>,
+    aidOrBvid: String,
+    maxVideos: String,
+    mode: NativeCollectionMode,
+    activeWorkId: String?,
+    onSessionChanged: (String) -> Unit,
+    onSaveSession: () -> Unit,
+    onClearSession: () -> Unit,
+    onCheckLogin: () -> Unit,
+    onFetchSeries: () -> Unit,
+    onSelectSeries: (WeeklySeries) -> Unit,
+    onAidOrBvidChanged: (String) -> Unit,
+    onLoadVideo: () -> Unit,
+    onModeChanged: (NativeCollectionMode) -> Unit,
+    onMaxVideosChanged: (String) -> Unit,
+    onCollect: () -> Unit,
+    onCancelCollection: () -> Unit,
+    onOpenHistory: (StoredMobileReport) -> Unit,
+    onDeleteHistory: (StoredMobileReport) -> Unit,
+    onImport: () -> Unit,
+) {
+    LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+        item {
+            Text("B站每周必看分析器", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            Text("Android 原生采集、分析、报告库")
+            OutlinedTextField(
+                value = session,
+                onValueChange = onSessionChanged,
+                label = { Text("B站 SESSDATA") },
+                visualTransformation = PasswordVisualTransformation(),
+                singleLine = true,
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = onSaveSession, enabled = !busy) { Text("加密保存") }
+                Button(onClick = onClearSession, enabled = !busy) { Text("退出") }
+                Button(onClick = onCheckLogin, enabled = !busy) { Text("检查登录") }
+            }
+            Text(loginStatus)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = onFetchSeries, enabled = !busy) { Text("读取每周必看") }
+                Button(onClick = onImport, enabled = !busy) { Text("导入报告 JSON") }
+            }
+            OutlinedTextField(
+                value = aidOrBvid,
+                onValueChange = onAidOrBvidChanged,
+                label = { Text("指定视频 aid / BV号") },
+                singleLine = true,
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Button(onClick = onLoadVideo, enabled = !busy) { Text("载入指定视频") }
+            status?.let { Text(it, color = MaterialTheme.colorScheme.secondary) }
+            if (busy) CircularProgressIndicator()
+        }
+        if (series.isNotEmpty()) {
+            item { Text("选择期号", style = MaterialTheme.typography.titleMedium) }
+            items(series.take(20), key = { "series-" + it.number }) { item ->
+                Card(Modifier.fillMaxWidth().clickable { onSelectSeries(item) }) {
+                    Text(
+                        "第 " + item.number + " 期 · " + (item.name.ifBlank { item.subject }),
+                        Modifier.padding(12.dp),
+                        fontWeight = if (item.number == selectedSeries?.number) FontWeight.Bold else FontWeight.Normal,
+                    )
+                }
+            }
+        }
+        if (videos.isNotEmpty()) {
+            item {
+                Text("采集模式", style = MaterialTheme.typography.titleMedium)
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    NativeCollectionMode.entries.forEach { candidate ->
+                        Button(onClick = { onModeChanged(candidate) }, enabled = !busy) {
+                            Text(if (mode == candidate) "✓ " + candidate.wireName else candidate.wireName)
+                        }
+                    }
+                }
+                OutlinedTextField(value = maxVideos, onValueChange = onMaxVideosChanged,
+                    label = { Text("最多视频数（1–200）") }, enabled = !busy, singleLine = true)
+                Button(onClick = onCollect, enabled = !busy) { Text("开始采集、分析并保存") }
+                if (activeWorkId != null) Button(onClick = onCancelCollection) { Text("取消后台任务") }
+            }
+            items(videos, key = { "video-" + it.aid }) { item ->
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text(item.title, fontWeight = FontWeight.SemiBold)
+                        Text("UP：" + item.ownerName + " · 播放 " + item.views + " · 评论 " + item.replies)
+                    }
+                }
+            }
+        }
+        if (history.isNotEmpty()) {
+            item { Divider(); Text("本机报告历史", style = MaterialTheme.typography.titleMedium) }
+            items(history, key = { it.storageKey }) { entry ->
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text(entry.seriesName.ifBlank { entry.reportId }, fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.clickable { onOpenHistory(entry) })
+                        Text("视频 " + entry.summary.videos + " · 评论 " + entry.summary.comments + " · " + entry.collectorStatus,
+                            modifier = Modifier.clickable { onOpenHistory(entry) })
+                        Button(onClick = { onDeleteHistory(entry) }, enabled = !busy) { Text("删除报告") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NativeReportScreen(
+    report: MobileReport,
+    busy: Boolean,
+    status: String?,
+    onBack: () -> Unit,
+    onExport: () -> Unit,
+    onSelectVideo: (MobileVideo) -> Unit,
+) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = onBack) { Text("返回") }
+            Button(onClick = onExport, enabled = !busy) { Text("导出 JSON") }
+        }
+        Text(report.seriesName.ifBlank { "分析报告" }, style = MaterialTheme.typography.headlineSmall)
+        Text(report.reportId + " · " + report.collectorStatus)
+        Text("视频 " + report.summary.videos + " · 播放 " + report.summary.views + " · 评论 " + report.summary.comments + " · 弹幕 " + report.summary.danmaku)
+        status?.let { Text(it) }
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(report.videos, key = { it.aid }) { video ->
+                Card(Modifier.fillMaxWidth().clickable { onSelectVideo(video) }) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text(video.title, fontWeight = FontWeight.SemiBold)
+                        Text("评论 " + video.metrics.comments + " · 弹幕 " + video.metrics.danmaku)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VideoDetail(video: MobileVideo, onBack: () -> Unit) {
+    val context = LocalContext.current
+    Column(Modifier.fillMaxSize().padding(16.dp)) {
+        Button(onClick = onBack) { Text("返回报告") }
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            item {
+                Text(video.title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                Text("UP：" + video.ownerName.ifBlank { "未知" })
+                Text("采集：" + video.collectionStrategy + " / " + video.collectionCompleteness)
+                Text("播放 " + video.metrics.views + " · 评论 " + video.metrics.comments + " · 回复 " + video.metrics.subReplies)
+                Text("弹幕 " + video.metrics.danmaku + " · " + video.metrics.danmakuDensityPerMinute + " 条/分钟")
+                Text("情感（" + video.sentiment.method + "）：正 " + video.sentiment.positive + " · 中 " + video.sentiment.neutral + " · 负 " + video.sentiment.negative)
+                Text("覆盖 " + (video.sentiment.coverage * 100).toInt() + "% · 未处理 " + video.sentiment.unprocessed)
+                video.bilibiliUrl?.let { url -> Button(onClick = { openVideo(context, url) }) { Text("在 Bilibili 打开") } }
+            }
+            items(video.topComments) { quote ->
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text(quote.text)
+                        Text("赞 " + quote.likes + " · 回复 " + quote.replies)
+                    }
+                }
+            }
+            items(video.peaks) { peak ->
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text(peak.second.toString() + " 秒 · " + peak.densityPerSixSeconds + " 条/6 秒")
+                        peak.samples.forEach { Text(it) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun openVideo(context: android.content.Context, url: String) {
+    if (!url.startsWith("https://www.bilibili.com/video/BV")) return
+    try { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+    catch (_: ActivityNotFoundException) { }
+}
+
+private fun safeFailure(error: Throwable): String = when (error) {
+    is BilibiliApiException -> error.kind.name
+    else -> error::class.simpleName ?: "操作失败"
+}
+
+private fun loginLabel(status: BilibiliLoginStatus): String = when (status) {
+    BilibiliLoginStatus.NOT_CONFIGURED -> "未设置 SESSDATA"
+    BilibiliLoginStatus.LOGGED_IN -> "登录有效"
+    BilibiliLoginStatus.LOGGED_OUT -> "SESSDATA 已失效或未登录"
+}

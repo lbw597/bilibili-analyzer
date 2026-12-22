@@ -1,19 +1,21 @@
-# Android offline viewer (M1 starter)
+# Android native client status
 
-This is an early, offline-only Kotlin/Jetpack Compose client for mobile-report-v1.json. It has no INTERNET permission. The importer uses Android's Storage Access Framework, reads at most 8 MiB, and passes the bytes to the pure Kotlin strict decoder before replacing the in-memory report. The UI provides a report summary, video list, and video detail view. It does not cache imports across process restarts yet and does not include the synthetic report-list API.
+The Android app is a native-first client for the project's core collection workflow, rather than only an offline report viewer.
 
-## Toolchain
+## Implemented in source
 
-The current development host was checked on 2026-12-21 and has no java, gradle, adb, sdkmanager, or Kotlin compiler command, and no Android SDK directory. No Android SDK or Gradle distribution was downloaded. The project is therefore not compiled or emulator-tested in this change.
+- Kotlin/Jetpack Compose UI for encrypted SESSDATA entry, login checks, weekly-series selection, direct aid/BV input, comment strategy selection, background task progress/cancel, report history/import/export, and per-video report details.
+- OkHttp clients pinned to HTTPS api.bilibili.com with bounded timeouts/response sizes, WBI signing, weekly list/video details, login status, comment page adapters and danmaku protobuf segment adapters. Credentials are stored in AndroidKeyStore-backed AES/GCM envelopes in app-private storage; credentials and raw comment text are never placed in WorkManager input or notifications.
+- Sequential WorkManager jobs with persisted progress, foreground notification, cancellation and a saved partial report when a later video fails. Comment-page requests apply classified transport/412/403 backoff; a danmaku transport error stops the job and saves completed videos. Current resume granularity is at the job/video level; a process death during one video's page/segment collection causes that video to be collected again.
+- Pure Kotlin comment pager, protobuf danmaku reader, adaptive limiter, dictionary sentiment and per-video statistics/summary builder. Reports use the shared versioned mobile-report-v1 JSON contract and are validated on encode/decode.
+- App-private report history uses opaque UUID file keys, a versioned metadata index, checksums and atomic replacement. Import/export uses the Android Storage Access Framework and an 8 MiB limit.
 
-The project pins Android Gradle Plugin 8.7.3 and Kotlin/Compose compiler plugin 2.2.10, and targets Gradle 8.9, JDK 17, and Android SDK 35. On an Android Studio machine with SDK 35 installed, open this directory as a Gradle project and run the Android Studio Sync/build/test actions. From a shell after installing Gradle 8.9: gradle --version; gradle wrapper --gradle-version 8.9; ./gradlew.bat :app:testDebugUnitTest :app:assembleDebug.
+## Remaining desktop feature parity
 
-The first gradle wrapper command creates wrapper scripts and JAR locally. Commit those generated wrapper files only after verifying their Gradle distribution checksum. No app data or report is uploaded; selecting a report grants this app temporary read access to the selected document only.
+Optional DeepSeek paid inference, Qwen/BERT/CEmotion/GGUF research pipelines, human annotation experiments, frame capture/MCP prompts, desktop HTML rendering and cross-week meme/owner comparison are not ported yet. QR login is also not ported; users currently enter SESSDATA manually or import a report. The report-list API/sample remains separate from local report history.
 
-## M1 boundaries
+## Build and validation
 
-- Import only one bilibili-analyzer.mobile-report v1 file at a time.
-- Enforce 8 MiB, 2000 videos, depth 32, duplicate-key rejection, known keys, and cross-field totals.
-- Open outbound video links only after validating the Bilibili HTTPS host and URL pattern.
-- A failed parse leaves the current in-memory report unchanged.
-- Persistent Room storage, an import history screen, list-response generation, online API, and APK publication remain future work.
+The project pins AGP 8.7.3, Kotlin/Compose/serialization plugin 2.2.10, Gradle 8.9, JDK 17 and Android SDK 35. Android CI runs gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug and uploads a debug APK as a 14-day artifact. The Windows development machine has no Java/Gradle/Android SDK, so validation is performed by remote Android CI; no emulator or physical-device UX test has been performed.
+
+See the [Android CI workflow](../.github/workflows/android-ci.yml) for the current build result and the [Android port plan](../android-port-plan.md) for remaining parity work.

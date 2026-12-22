@@ -1,8 +1,8 @@
 # Android 移植实施方案
 
-建议先做 Kotlin + Jetpack Compose 的离线报告阅读器，再接只读报告 API。Python 继续负责采集、统计、报告生成与模型推理；Android 负责导入、缓存、筛选、图表和跳转 B 站。这样可以直接使用本项目已生成的数据，不必先把整套 Python 运行时和研究模型搬进手机。
+Android 维护线使用 Kotlin + Jetpack Compose 原生采集与离线报告。采集协议、分页、protobuf、统计和报告契约迁移到 Kotlin；Python 继续作为桌面端与研究实验环境。移动端首版聚焦 B 站周榜/指定视频、评论/弹幕、断点以外的作业恢复、核心统计和本地报告历史，不移植训练环境与桌面 HTML。
 
-本文基于 2026-12-22 的代码检查。移动端 JSON Schema、完整报告/周报列表合成示例和 export_mobile_report.py 组成 M0 导出契约；采集命令仍需显式运行 exporter。列表示例是独立合成样本，尚无从 weekly_summary.json 生成列表项的实现或测试，列表 API 也未实现。Android M1 Kotlin/Compose 离线阅读器源码及 Android CI workflow 已加入；本机无 SDK/Gradle，尚未编译或模拟器验证。
+本文基于 2026-12-22 的代码检查。移动端 JSON Schema、完整报告/周报列表合成示例和 export_mobile_report.py 组成共享 v1 契约；Python 采集命令仍需显式运行 exporter。Android 已在该契约之上增加 Kotlin/Compose 原生入口、远程 B 站 API、加密凭证、WorkManager 采集、Kotlin 统计、离线报告库和 JSON 导入/导出。代码与测试正在首次集成；本机无 SDK/Gradle，须以 Android CI 验证编译和 JVM 测试。列表示例仍是独立合成样本，尚无从 weekly_summary.json 生成列表项的实现或 API。
 
 ## 1. 已有代码与可复用边界
 
@@ -120,12 +120,12 @@ M0 导出器已实现初版；下表记录其当前验证状态和后续未实�
 | 阶段 | 预计工作量 | 可交付物 | 验收条件 |
 | --- | --- | --- | --- |
 | M0：导出器 | 已完成；Android 构建待 CI 首验 | 独立 exporter、v1 schema、完整报告/周报列表合成示例、CLI；不改采集核心 | 已验证稳定内容 hash、JSON Schema 边界、情感分类/弃答/未处理分母、空目录和旧格式、采集状态、collection_metadata 回退、缺失时长为 null、8 MiB 上限且超限不覆盖、运行目录输出保护和离线期名处理；Android 导入性能和真机 UI 尚未测量 |
-| M1：离线 Android | 源码初版已完成；构建未验证 | Kotlin/Compose SAF 导入、报告概览、视频列表与详情、严格 JSON 解码；无 INTERNET 权限 | 待 Android CI 首次 JVM 测试与 APK 构建成功，再做模拟器/真机文件导入、旋转和重启验收；当前不含持久历史缓存 |
-| M2：只读联网 | 1～2 天 | 单独 API 适配器、配对/撤销、分页/ETag/缓存 | 非授权请求拒绝；401/429/超时/离线都可恢复；服务端路径不由请求拼接；手机不接触 B 站凭证 |
-| M3：高级展示 | 1～2 天 | 小型热度图、关键词/跨期对比、可选安全模板页 | 数值与 Python 同口径；小样本/缺失明确；中等内存真机滚动、峰值内存、导入耗时达标 |
-| M4：远程任务（可选） | 2～3 天 | 受限 job API、状态/取消、采集参数与预算 | 取消/重启/重复提交可恢复；原有限流策略有效；多任务不读写同一输出快照 |
+| M1：契约与离线报告 | 已实现并曾通过首个 Android CI build | v1 decoder/encoder、SAF 导入导出、加密 report history、概览与详情 | 2026-12-22 已有一次 JVM test + assembleDebug 成功；需后续 CI 复核当轮未提交变化 |
+| M2：原生采集闭环 | 源码集成中，CI 待触发 | 每周必看/指定 aid、SESSDATA 加密、WBI、评论 time/maximized/full、弹幕分段、核心情感/统计、WorkManager 后台作业和部分结果报告 | WorkManager 进度/取消/部分结果安全；评论完整性 unknown/partial/complete 不混淆；任务配置不含凭证/评论；Android CI 编译+JVM tests 通过 |
+| M3：恢复与真机可靠性 | 待实施 | 按视频乃至分页/弹幕 segment checkpoint、扫码登录、断网/限流恢复和电量限制策略 | 杀进程/重启后不重复已持久化视频；前后台/飞行模式/412/403稳定；真机 Android 8+测试 |
+| M4：完整展示与研究可选路线 | 待规划 | 关键词/表情/时间曲线/跨视频对比；可选离线或服务端模型；正式 APK/Release | Python golden synthetic fixtures一致；模型能力、质量和许可分别决策；无 debug APK 冒充正式版本 |
 
-M0 的结构和业务契约校验由开发测试依赖 jsonschema 执行；Python exporter 运行只依赖现有依赖，不要求安装 Android/Schema runtime。Android Kotlin 合成报告由 Python jsonschema 测试校验，防止跨端 fixture 漂移。当前 Python 全量测试 374 passed；Android 单测与 APK 构建待首次 Android CI。本机缺 JDK、Gradle 和 SDK。M1 真机目标：Android 8.0+、4 GB RAM、200 视频/不超过 8 MiB；导入到列表 3 秒内、滚动无持续卡顿。目标尚未实测。工程固定 AGP 8.7.3、Kotlin/Compose 2.2.10、Gradle 8.9、JDK 17 和 SDK 35；兼容性已审阅但未编译。
+M0 的结构/业务契约由 Python jsonschema 测试验证，Android Kotlin fixture会被同一 Schema 检查。Android 工程固定 AGP 8.7.3、Kotlin/Compose 2.2.10、Gradle 8.9、JDK 17 和 SDK 35；首个 Android CI 已证明基础 M1 可编译，但当前新集成需再次跑 CI。Windows 本机缺 JDK、Gradle 和 SDK，不能本地跑 Kotlin tests。M1 真机目标为 Android 8.0+、4 GB RAM、200 视频/不超过 8 MiB；导入到列表 3 秒内、滚动无持续卡顿，目前没有真机测量。WorkManager 当前在整份作业失败/取消后保存部分报告，不承诺进程被杀后从评论页/弹幕分段继续。
 
 ## 10. 优先风险与决策门槛
 
@@ -140,4 +140,4 @@ M0 的结构和业务契约校验由开发测试依赖 jsonschema 执行；Pytho
 | P2 | 一开始追求手机离线 LLM 拖慢交付 | 先用读取现成报告验证需求；模型需单独证明质量、体积、延迟和热量可接受 |
 | P2 | 过早让服务端作业控制替代现有 CLI | M0/M1 完成后再决定；先 API 只读，job 状态/权限另设计 |
 
-M0 导出器可作为 M1 输入；M1 Android 源码与 CI 配置已加入，但首轮 CI 构建、APK 产出和真机验收仍待完成。M2 依赖 M0 契约稳定；M3/M4 按实际使用需求选择。
+当前已从离线阅读器扩展到原生登录、直接 B 站 API、评论/弹幕采集、核心统计和持久报告作业；这仍不是与桌面所有可选功能等价。扫码登录、逐页 checkpoint、模型/标注研究、截图/MCP 和跨周复杂展示继续列入后续里程碑。没有声称本次改动已在 Android CI 编译成功，需先跑当前集成后的 Android CI。

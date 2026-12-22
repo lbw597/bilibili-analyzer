@@ -3,6 +3,9 @@ package com.lbw597.bilibilianalyzer
 data class MobileReport(
     val reportId: String,
     val exportedAt: String,
+    val sourceRunId: String = "android-run",
+    val generatedAtRaw: String? = null,
+    val sourceTimezone: String? = null,
     val seriesNumber: Long?,
     val seriesName: String,
     val collectorStatus: String,
