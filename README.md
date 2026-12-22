@@ -114,7 +114,7 @@ python dashboard.py bilibili_output/20260911_180000          # 另开一个终�
     python export_mobile_report.py bilibili_output/20260911_180000
     python export_mobile_report.py bilibili_output/20260911_180000 -o exports/report.json --report-id issue-389-v1
 
-导出只读取本地运行数据并生成白名单 JSON，不发送网络请求，也不复制 comments.json / danmaku.json 原始全集。每条视频最多带 3 条评论摘录（每条最多 140 字）和 5 个高潮区间的弹幕样本（每区间最多 4 条、每条最多 24 字）；不包含 Cookie、评论者 UID/昵称、mid_hash、本机绝对路径或图片。导出上限为 8 MiB、2000 条视频，超限时拒绝写文件。评论和弹幕摘录是原始用户文本，白名单不做联系方式或其他个人信息识别，分享前请人工检查；视频投稿者名称仍会保留。缺少期名时保留空值。字段定义与合成示例见 [contracts/mobile-report-v1.schema.json](contracts/mobile-report-v1.schema.json) 和 [android-port-plan.md](android-port-plan.md)。M0 导出器及契约测试已完成；Android 应用和 APK 尚未提供。
+导出只读取本地运行数据并生成白名单 JSON，不发送网络请求，也不复制 comments.json / danmaku.json 原始全集。每条视频最多带 3 条评论摘录（每条最多 140 字）和 5 个高潮区间的弹幕样本（每区间最多 4 条、每条最多 24 字）；不包含 Cookie、评论者 UID/昵称、mid_hash、本机绝对路径或图片。导出上限为 8 MiB、2000 条视频，超限时拒绝写文件。评论和弹幕摘录是原始用户文本，白名单不做联系方式或其他个人信息识别，分享前请人工检查；视频投稿者名称仍会保留。缺少期名时保留空值。字段定义与合成示例见 [contracts/mobile-report-v1.schema.json](contracts/mobile-report-v1.schema.json) 和 [android-port-plan.md](android-port-plan.md)。M0 导出器及契约测试已完成；Android M1 源码和构建 workflow 已加入，但尚未编译或生成 APK。
 
 ### 周报网页
 

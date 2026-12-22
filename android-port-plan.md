@@ -2,7 +2,7 @@
 
 建议先做 Kotlin + Jetpack Compose 的离线报告阅读器，再接只读报告 API。Python 继续负责采集、统计、报告生成与模型推理；Android 负责导入、缓存、筛选、图表和跳转 B 站。这样可以直接使用本项目已生成的数据，不必先把整套 Python 运行时和研究模型搬进手机。
 
-本文基于 2026-12-21 的代码检查。[移动端 JSON Schema](contracts/mobile-report-v1.schema.json)、[完整报告合成示例](contracts/examples/mobile-report-v1.example.json)、[周报列表合成示例](contracts/examples/mobile-report-list-v1.example.json) 和 `export_mobile_report.py` 组成 M0 导出契约；采集命令仍不会自动生成该格式，需要显式运行 exporter。报告导出器和契约测试已完成；列表示例是独立的合成契约样本，目前没有从 `weekly_summary.json` 生成列表项的实现或测试，列表 API 也尚未实现。Android 工程、SDK 安装和 APK 构建尚未执行，采集核心未改。
+本文基于 2026-12-22 的代码检查。移动端 JSON Schema、完整报告/周报列表合成示例和 export_mobile_report.py 组成 M0 导出契约；采集命令仍需显式运行 exporter。列表示例是独立合成样本，尚无从 weekly_summary.json 生成列表项的实现或测试，列表 API 也未实现。Android M1 Kotlin/Compose 离线阅读器源码及 Android CI workflow 已加入；本机无 SDK/Gradle，尚未编译或模拟器验证。
 
 ## 1. 已有代码与可复用边界
 
@@ -119,13 +119,13 @@ M0 导出器已实现初版；下表记录其当前验证状态和后续未实�
 
 | 阶段 | 预计工作量 | 可交付物 | 验收条件 |
 | --- | --- | --- | --- |
-| M0：导出器 | 已完成；Android 工程未开始 | 独立 exporter、v1 schema、完整报告/周报列表合成示例、CLI；不改采集核心 | 已验证稳定内容 hash、JSON Schema 结构与字段边界、情感分类/弃答/未处理分母、空目录和旧格式、未知/部分/完成状态、collection_metadata 回退、缺失时长保留 null、8 MiB 拒绝且不覆盖旧目标、运行目录输出路径保护、离线期名处理；Android 导入性能和真机 UI 尚未测量 |
-| M1：离线 Android | 1～2 天 | Kotlin/Compose 小工程、导入/列表/概览/详情/删除/外链 | 飞行模式完整浏览；重启后缓存恢复；非法/超限 JSON 不覆盖旧报告；旋转与取消导入无数据损坏 |
+| M0：导出器 | 已完成；Android 构建待 CI 首验 | 独立 exporter、v1 schema、完整报告/周报列表合成示例、CLI；不改采集核心 | 已验证稳定内容 hash、JSON Schema 边界、情感分类/弃答/未处理分母、空目录和旧格式、采集状态、collection_metadata 回退、缺失时长为 null、8 MiB 上限且超限不覆盖、运行目录输出保护和离线期名处理；Android 导入性能和真机 UI 尚未测量 |
+| M1：离线 Android | 源码初版已完成；构建未验证 | Kotlin/Compose SAF 导入、报告概览、视频列表与详情、严格 JSON 解码；无 INTERNET 权限 | 待 Android CI 首次 JVM 测试与 APK 构建成功，再做模拟器/真机文件导入、旋转和重启验收；当前不含持久历史缓存 |
 | M2：只读联网 | 1～2 天 | 单独 API 适配器、配对/撤销、分页/ETag/缓存 | 非授权请求拒绝；401/429/超时/离线都可恢复；服务端路径不由请求拼接；手机不接触 B 站凭证 |
 | M3：高级展示 | 1～2 天 | 小型热度图、关键词/跨期对比、可选安全模板页 | 数值与 Python 同口径；小样本/缺失明确；中等内存真机滚动、峰值内存、导入耗时达标 |
 | M4：远程任务（可选） | 2～3 天 | 受限 job API、状态/取消、采集参数与预算 | 取消/重启/重复提交可恢复；原有限流策略有效；多任务不读写同一输出快照 |
 
-M0 的结构和业务契约校验由开发测试依赖 jsonschema 执行；Python exporter 生产运行只依赖标准库及项目现有依赖，不要求安装 Android 或 JSON Schema runtime。`python -m pytest -q tests/test_mobile_contract.py tests/test_mobile_export.py` 本次通过 16 项测试。M1 真机目标先定为：Android 8.0+、4 GB RAM、200 视频/不超过 8 MiB 的聚合 JSON；导入到列表 3 秒内、滚动无持续卡顿。它们是验收目标，当前没有 APK 或真机性能测量。首个 Android 工程需要根据所用 Compose 稳定版本确认 minSdk、JDK、AGP 兼容范围，再固定依赖版本。
+M0 的结构和业务契约校验由开发测试依赖 jsonschema 执行；Python exporter 运行只依赖现有依赖，不要求安装 Android/Schema runtime。Android Kotlin 合成报告由 Python jsonschema 测试校验，防止跨端 fixture 漂移。当前 Python 全量测试 374 passed；Android 单测与 APK 构建待首次 Android CI。本机缺 JDK、Gradle 和 SDK。M1 真机目标：Android 8.0+、4 GB RAM、200 视频/不超过 8 MiB；导入到列表 3 秒内、滚动无持续卡顿。目标尚未实测。工程固定 AGP 8.7.3、Kotlin/Compose 2.2.10、Gradle 8.9、JDK 17 和 SDK 35；兼容性已审阅但未编译。
 
 ## 10. 优先风险与决策门槛
 
@@ -140,4 +140,4 @@ M0 的结构和业务契约校验由开发测试依赖 jsonschema 执行；Pytho
 | P2 | 一开始追求手机离线 LLM 拖慢交付 | 先用读取现成报告验证需求；模型需单独证明质量、体积、延迟和热量可接受 |
 | P2 | 过早让服务端作业控制替代现有 CLI | M0/M1 完成后再决定；先 API 只读，job 状态/权限另设计 |
 
-M0 导出器已进入仓库并可作为 M1 的输入；M1 仍需创建 Kotlin/Compose 工程和真机验收，当前没有 APK、SDK 构建或性能实测。M2 以 M0 契约稳定为前提；M3/M4 按实际使用需求选择。
+M0 导出器可作为 M1 输入；M1 Android 源码与 CI 配置已加入，但首轮 CI 构建、APK 产出和真机验收仍待完成。M2 依赖 M0 契约稳定；M3/M4 按实际使用需求选择。
