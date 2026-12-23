@@ -54,7 +54,7 @@ class BilibiliQrLoginTest {
         val challenge = login.start()
         val error = expectQrFailure { login.poll(challenge) }
         assertEquals(BilibiliQrFailureKind.MALFORMED_RESPONSE, error.kind)
-        assertFalse(error.toString().contains("attacker-value"))
+        assertFalse(error.toString().contains("synthetic-session-cookie-123"))
     }
 
     @Test

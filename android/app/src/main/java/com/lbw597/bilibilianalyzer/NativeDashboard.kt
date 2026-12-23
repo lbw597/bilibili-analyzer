@@ -297,9 +297,12 @@ fun NativeDashboard(activity: ComponentActivity) {
 
     LaunchedEffect(qrAttempt) {
         if (qrAttempt <= 0) return@LaunchedEffect
+        val attempt = qrAttempt
+        operationBusy = true
         qrStatus = "正在生成二维码…"
         qrChallenge = null
         qrBitmap = null
+        var terminalResult = false
         try {
             val challenge = withContext(Dispatchers.IO) { qrLogin.start() }
             val bitmap = withContext(Dispatchers.Default) { createQrBitmap(challenge.url) }
@@ -314,10 +317,12 @@ fun NativeDashboard(activity: ComponentActivity) {
                     BilibiliQrPollResult.WaitingForScan -> qrStatus = "等待扫码…"
                     BilibiliQrPollResult.WaitingForConfirmation -> qrStatus = "已扫码，请在 App 中确认"
                     BilibiliQrPollResult.Expired -> {
+                        terminalResult = true
                         qrStatus = "二维码已过期，请重新发起扫码"
                         break
                     }
                     is BilibiliQrPollResult.Success -> {
+                        terminalResult = true
                         withContext(Dispatchers.IO) { credentials.save(result.sessdata) }
                         session = result.sessdata
                         loginStatus = "扫码登录成功，SESSDATA 已加密保存"
@@ -326,14 +331,17 @@ fun NativeDashboard(activity: ComponentActivity) {
                     }
                 }
             }
-            if (pollCount >= QR_MAX_POLL_COUNT) qrStatus = "二维码等待超时，请重新发起扫码"
+            if (!terminalResult && pollCount >= QR_MAX_POLL_COUNT) {
+                qrStatus = "二维码等待超时，请重新发起扫码"
+            }
         } catch (error: Throwable) {
             if (error is CancellationException) throw error
+            terminalResult = true
             qrStatus = "扫码登录失败：" + safeFailure(error)
         } finally {
             qrChallenge = null
             qrBitmap = null
-            operationBusy = false
+            if (qrAttempt == attempt) operationBusy = false
         }
     }
 
@@ -550,7 +558,11 @@ fun NativeDashboard(activity: ComponentActivity) {
 
     if (qrAttempt > 0) {
         AlertDialog(
-            onDismissRequest = { qrAttempt = 0; qrStatus = "" },
+            onDismissRequest = {
+                operationBusy = false
+                qrAttempt = 0
+                qrStatus = ""
+            },
             title = { Text("哔哩哔哩扫码登录") },
             text = {
                 Column(
@@ -568,11 +580,18 @@ fun NativeDashboard(activity: ComponentActivity) {
                 }
             },
             confirmButton = {
-                TextButton(onClick = { qrAttempt = 0; qrStatus = "" }) { Text("关闭") }
+                TextButton(onClick = {
+                    operationBusy = false
+                    qrAttempt = 0
+                    qrStatus = ""
+                }) { Text("关闭") }
             },
             dismissButton = {
                 if (qrChallenge == null && qrBitmap == null && qrStatus.isNotBlank()) {
-                    TextButton(onClick = { qrAttempt++ }) { Text("重新生成") }
+                    TextButton(onClick = {
+                        operationBusy = true
+                        qrAttempt++
+                    }) { Text("重新生成") }
                 }
             },
         )

@@ -26,6 +26,9 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.suspendCancellableCoroutine
 
+private const val QR_GENERATE_PATH = "/x/passport-login/web/qrcode/generate"
+private const val QR_POLL_PATH = "/x/passport-login/web/qrcode/poll"
+
 /** The QR challenge deliberately redacts both the URL token and qrcode key from toString(). */
 class BilibiliQrChallenge internal constructor(
     val url: String,
@@ -86,7 +89,7 @@ class BilibiliQrLogin internal constructor(
     constructor() : this(OkHttpBilibiliQrTransport(), System::currentTimeMillis)
 
     suspend fun start(): BilibiliQrChallenge {
-        val root = request(GENERATE_PATH).root
+        val root = request(QR_GENERATE_PATH).root
         val data = root.requiredObject("data", "QR generate response")
         val url = validateOfficialUrl(data.requiredString("url", "QR generate response"))
         val key = data.requiredString("qrcode_key", "QR generate response")
@@ -102,7 +105,7 @@ class BilibiliQrLogin internal constructor(
 
     suspend fun poll(challenge: BilibiliQrChallenge): BilibiliQrPollResult {
         if (nowMillis() >= challenge.expiresAtEpochMillis) return BilibiliQrPollResult.Expired
-        val response = request(POLL_PATH, mapOf("qrcode_key" to challenge.key))
+        val response = request(QR_POLL_PATH, mapOf("qrcode_key" to challenge.key))
         val root = response.root
         val data = root.requiredObject("data", "QR poll response")
         return when (data.requiredLong("code", "QR poll response")) {
@@ -184,20 +187,19 @@ class BilibiliQrLogin internal constructor(
         return runCatching { SessdataNormalizer.normalize(value) }.getOrNull()
     }
 
-    private fun validateOfficialUrl(raw: String): String {
-        return validateUrl(raw, setOf(PASSPORT_HOST))
-    }
+    private fun validateOfficialUrl(raw: String): String =
+        validateUrl(raw, setOf(PASSPORT_HOST)).toString()
 
-    private fun validateCallbackUrl(raw: String): String =
+    private fun validateCallbackUrl(raw: String): HttpUrl =
         validateUrl(raw, setOf(PASSPORT_HOST, CALLBACK_HOST))
 
-    private fun validateUrl(raw: String, allowedHosts: Set<String>): String {
+    private fun validateUrl(raw: String, allowedHosts: Set<String>): HttpUrl {
         val parsed = try { raw.toHttpUrl() } catch (_: Exception) { throw malformed("Bilibili QR URL is invalid") }
         if (parsed.scheme != "https" || parsed.host !in allowedHosts ||
             parsed.port != HTTPS_PORT || parsed.username.isNotEmpty() || parsed.password.isNotEmpty() ||
             parsed.fragment != null || parsed.encodedPath.isEmpty()
         ) throw malformed("Bilibili QR URL is not an official HTTPS URL")
-        return parsed.toString()
+        return parsed
     }
 
     private fun malformed(message: String) =
@@ -207,8 +209,6 @@ class BilibiliQrLogin internal constructor(
         const val PASSPORT_HOST = "passport.bilibili.com"
         const val CALLBACK_HOST = "passport.biligame.com"
         const val HTTPS_PORT = 443
-        const val GENERATE_PATH = "/x/passport-login/web/qrcode/generate"
-        const val POLL_PATH = "/x/passport-login/web/qrcode/poll"
         const val QR_SUCCESS = 0L
         const val QR_EXPIRED = 86038L
         const val QR_SCANNED = 86090L
@@ -231,7 +231,7 @@ private class OkHttpBilibiliQrTransport(
         .build(),
 ) : BilibiliQrTransport {
     override suspend fun get(path: String, query: Map<String, String>): BilibiliQrHttpResponse {
-        if (path != GENERATE_PATH && path != POLL_PATH) {
+        if (path != QR_GENERATE_PATH && path != QR_POLL_PATH) {
             throw BilibiliQrLoginException(BilibiliQrFailureKind.MALFORMED_RESPONSE, "QR endpoint is not allowed")
         }
         val url = BASE_URL.newBuilder().addPathSegments(path.removePrefix("/"))

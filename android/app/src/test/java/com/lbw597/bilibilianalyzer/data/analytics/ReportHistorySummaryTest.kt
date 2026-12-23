@@ -26,13 +26,24 @@ class ReportHistorySummaryTest {
             report("snapshot-a", 22, "2026-01-10T00:00:00Z", comments = 4, danmaku = 5,
                 positive = 2, neutral = 1, negative = 1, completed = 1, planned = 2, status = "partial"),
             report("snapshot-b", 22, "2026-01-11T00:00:00Z", comments = 3, danmaku = 8,
-                positive = 1, neutral = 1, negative = 1, completed = 2, planned = 2, status = "complete"),
+                positive = 1, neutral = 1, negative = 1, completed = 1, planned = 1, status = "complete"),
         )
+        val fromReports = ReportHistorySummarizer.summarize(reports)
+        val fromSnapshots = ReportHistorySummarizer.summarizeSnapshots(reports.map(MobileReport::toHistorySnapshot))
 
-        assertEquals(
-            ReportHistorySummarizer.summarize(reports),
-            ReportHistorySummarizer.summarizeSnapshots(reports.map(MobileReport::toHistorySnapshot)),
-        )
+        assertEquals(fromReports, fromSnapshots)
+        val row = fromSnapshots.single()
+        assertEquals("partial", row.collectorStatus)
+        assertEquals(2, row.reportCount)
+        assertEquals(2L, row.completedVideos)
+        assertEquals(3L, row.plannedVideos)
+        assertEquals(2L, row.totalVideos)
+        assertEquals(7L, row.totalComments)
+        assertEquals(13L, row.totalDanmaku)
+        assertEquals(3L, row.positive)
+        assertEquals(2L, row.neutral)
+        assertEquals(2L, row.negative)
+        assertEquals("2026-01-11T00:00:00Z", row.latestExportedAt)
     }
 
     @Test
@@ -56,6 +67,20 @@ class ReportHistorySummaryTest {
             summarizeReportHistory(listOf(first, second)),
             summarizeReportHistory(listOf(second, first)),
         )
+    }
+
+    @Test
+    fun duplicateIdsWithEqualTimestampsAndDifferentSentimentRemainDeterministic() {
+        val first = report("sentiment-conflict", 23, "2026-01-10T00:00:00Z", comments = 2,
+            positive = 2, neutral = 0, negative = 0)
+        val second = report("sentiment-conflict", 23, "2026-01-10T00:00:00Z", comments = 2,
+            positive = 0, neutral = 0, negative = 2)
+        val forward = ReportHistorySummarizer.summarizeSnapshots(listOf(first, second).map(MobileReport::toHistorySnapshot))
+        val reverse = ReportHistorySummarizer.summarizeSnapshots(listOf(second, first).map(MobileReport::toHistorySnapshot))
+
+        assertEquals(forward, reverse)
+        assertEquals(1, forward.single().reportCount)
+        assertEquals(2L, forward.single().positive + forward.single().neutral + forward.single().negative)
     }
 
     @Test
