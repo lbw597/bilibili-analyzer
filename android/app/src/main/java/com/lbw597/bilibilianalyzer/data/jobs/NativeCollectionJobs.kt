@@ -305,8 +305,8 @@ class NativeCollectionRunner(
             failure = NativeCollectionFailure.STORAGE
             null
         }
-        if (failure == null && completedCount == videos.size && workId != null) {
-            runCatching { checkpointStore.clear(workId) }
+        if (failure == null && completedCount == videos.size) {
+            workId?.let { id -> runCatching { checkpointStore.clear(id) } }
         }
         cancellation?.let { throw it }
         return NativeCollectionResult(report, storageKey, completedCount, videos.size, failure)
