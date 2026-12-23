@@ -109,14 +109,21 @@ class NativeCollectionJobsTest {
                 .run(NativeCollectionRequest(389, 3, NativeCommentStrategy.TIME))
             val store = FileNativeCollectionCheckpointStore(temp)
             val fingerprint = "a".repeat(64)
+            assertEquals(389L, result.report.seriesNumber)
+            assertEquals(1L, result.report.completedVideos)
+            assertEquals(3L, result.report.plannedVideos)
+            assertEquals("BV11", result.report.videos.single().bvid)
             store.save(workId, NativeCollectionCheckpoint(fingerprint, setOf(1L), result.report))
 
-            val loaded = store.load(workId, fingerprint)
+            // Recreate the store to exercise the payload that a restarted worker reads from disk.
+            val reopened = FileNativeCollectionCheckpointStore(temp)
+            val loaded = reopened.load(workId, fingerprint)
             assertEquals(setOf(1L), loaded?.completedAids)
-            assertEquals(result.report.videos, loaded?.report?.videos)
-            assertNull(store.load(workId, "b".repeat(64)))
+            assertEquals(result.report, loaded?.report)
+            assertNull(reopened.load(workId, "b".repeat(64)))
+            assertNull(reopened.load(UUID.randomUUID(), fingerprint))
             store.clear(workId)
-            assertNull(store.load(workId, fingerprint))
+            assertNull(reopened.load(workId, fingerprint))
         } finally {
             temp.deleteRecursively()
         }

@@ -2,11 +2,9 @@ package com.lbw597.bilibilianalyzer
 
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 
 /** Encodes the immutable mobile-report-v1 wire contract used by Python and the Android importer. */
@@ -22,14 +20,14 @@ object MobileReportEncoder {
             put("source", buildJsonObject {
                 put("run_id", report.sourceRunId)
                 put("series", buildJsonObject {
-                    report.seriesNumber?.let { put("number", it) } ?: put("number", kotlinx.serialization.json.JsonNull)
+                    put("number", report.seriesNumber)
                     put("name", report.seriesName)
                 })
-                report.generatedAtRaw?.let { put("generated_at_raw", it) } ?: put("generated_at_raw", kotlinx.serialization.json.JsonNull)
-                report.sourceTimezone?.let { put("timezone", it) } ?: put("timezone", kotlinx.serialization.json.JsonNull)
+                put("generated_at_raw", report.generatedAtRaw)
+                put("timezone", report.sourceTimezone)
                 put("collector_status", report.collectorStatus)
-                report.completedVideos?.let { put("completed_videos", it) } ?: put("completed_videos", kotlinx.serialization.json.JsonNull)
-                report.plannedVideos?.let { put("planned_videos", it) } ?: put("planned_videos", kotlinx.serialization.json.JsonNull)
+                put("completed_videos", report.completedVideos)
+                put("planned_videos", report.plannedVideos)
             })
             put("summary", buildJsonObject {
                 put("videos", report.summary.videos)
@@ -50,15 +48,15 @@ object MobileReportEncoder {
 
     private fun encodeVideo(video: MobileVideo) = buildJsonObject {
         put("aid", video.aid)
-        video.bvid?.let { put("bvid", it) } ?: put("bvid", kotlinx.serialization.json.JsonNull)
+        put("bvid", video.bvid)
         put("title", video.title)
         put("owner_name", video.ownerName)
-        video.bilibiliUrl?.let { put("bilibili_url", it) } ?: put("bilibili_url", kotlinx.serialization.json.JsonNull)
-        video.durationSeconds?.let { put("duration_seconds", it) } ?: put("duration_seconds", kotlinx.serialization.json.JsonNull)
+        put("bilibili_url", video.bilibiliUrl)
+        put("duration_seconds", video.durationSeconds)
         put("collection", buildJsonObject {
             put("strategy", video.collectionStrategy)
             put("completeness", video.collectionCompleteness)
-            video.reportedTotal?.let { put("reported_total", it) } ?: put("reported_total", kotlinx.serialization.json.JsonNull)
+            put("reported_total", video.reportedTotal)
         })
         put("metrics", buildJsonObject {
             put("views", video.metrics.views)
@@ -69,8 +67,8 @@ object MobileReportEncoder {
         })
         put("sentiment", buildJsonObject {
             put("method", video.sentiment.method)
-            video.sentiment.modelId?.let { put("model_id", it) } ?: put("model_id", kotlinx.serialization.json.JsonNull)
-            video.sentiment.modelRevision?.let { put("model_revision", it) } ?: put("model_revision", kotlinx.serialization.json.JsonNull)
+            put("model_id", video.sentiment.modelId)
+            put("model_revision", video.sentiment.modelRevision)
             put("context", video.sentiment.context)
             put("counts", buildJsonObject {
                 put("positive", video.sentiment.positive)
@@ -98,7 +96,7 @@ object MobileReportEncoder {
                     put("second", peak.second)
                     put("density_per_6_seconds", peak.densityPerSixSeconds)
                     put("samples", buildJsonArray { peak.samples.take(4).forEach { add(kotlinx.serialization.json.JsonPrimitive(it.take(24))) } })
-                    peak.bilibiliUrl?.let { put("bilibili_url", it) } ?: put("bilibili_url", kotlinx.serialization.json.JsonNull)
+                    put("bilibili_url", peak.bilibiliUrl)
                 })
             }
         })

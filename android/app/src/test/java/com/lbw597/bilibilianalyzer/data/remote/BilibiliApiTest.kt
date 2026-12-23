@@ -12,7 +12,10 @@ class BilibiliApiTest {
         assertTrue(isAllowedBilibiliApiPath("/x/v2/dm/web/seg.so"))
         assertTrue(isAllowedBilibiliApiPath("/x/web-interface/popular/series/one"))
         assertFalse(isAllowedBilibiliApiPath("/x/../admin"))
+        assertFalse(isAllowedBilibiliApiPath("/x/./view"))
         assertFalse(isAllowedBilibiliApiPath("//other.example/path"))
+        assertFalse(isAllowedBilibiliApiPath("/x//view"))
+        assertFalse(isAllowedBilibiliApiPath("/x/%2e%2e/admin"))
         assertFalse(isAllowedBilibiliApiPath("/path?query=1"))
         assertFalse(isAllowedBilibiliApiPath("https://other.example/path"))
     }

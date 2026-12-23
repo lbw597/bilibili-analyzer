@@ -135,7 +135,7 @@ class CollectorCoreTest {
             CommentPage(replies = listOf(comment(9)), reportedTotal = 1,
                 cursor = CommentCursor(0, true, true, 1))
         }
-        val limiter = AdaptiveRateLimiter(baseDelayMillis = 100, jitterFraction = 0.0,
+        val limiter = AdaptiveRateLimiter(baseDelayMillis = 500, jitterFraction = 0.0,
             sleeper = sleeper, randomUnit = { 0.5 })
         val result = CommentPager(source, CollectorRequestExecutor(sleeper), limiter).collectFull(8)
 
@@ -144,6 +144,7 @@ class CollectorCoreTest {
         assertEquals(CollectionCompleteness.COMPLETE, result.completeness)
         assertEquals(1L, limiter.stats().totalFailures)
         assertEquals(1L, limiter.stats().totalSuccesses)
+        assertEquals(500L, limiter.currentDelayMillis())
         assertNull(CollectorRetryPolicy.delayMillis(CollectorRequestFailure.TRANSPORT, 7))
         assertEquals(40_000L, CollectorRetryPolicy.delayMillis(CollectorRequestFailure.RATE_LIMIT_412, 1))
         assertEquals(20_000L, CollectorRetryPolicy.delayMillis(CollectorRequestFailure.BLOCKED_403, 1))

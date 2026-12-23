@@ -1,6 +1,7 @@
 package com.lbw597.bilibilianalyzer
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class MobileReportEncoderTest {
@@ -10,10 +11,53 @@ class MobileReportEncoderTest {
             MobileReportEncoderTestFixture.json.toByteArray(Charsets.UTF_8),
         )
         val output = MobileReportDecoder.decode(MobileReportEncoder.encode(input))
-        assertEquals(input.reportId, output.reportId)
-        assertEquals(input.sourceRunId, output.sourceRunId)
-        assertEquals(input.summary, output.summary)
-        assertEquals(input.videos, output.videos)
+        assertEquals(input, output)
+    }
+
+    @Test
+    fun preservesPopulatedOptionalMetadataAndVideoLinks() {
+        val base = MobileReportDecoder.decode(MobileReportEncoderTestFixture.json.toByteArray(Charsets.UTF_8))
+        val video = base.videos.single().copy(
+            bvid = "BV1abc",
+            bilibiliUrl = "https://www.bilibili.com/video/BV1abc",
+            sentiment = base.videos.single().sentiment.copy(
+                method = "model",
+                modelId = "synthetic-model",
+                modelRevision = "revision-1",
+                context = "title_and_comment",
+            ),
+            peaks = listOf(DanmakuPeak(12, 4, listOf("合成样本"), "https://www.bilibili.com/video/BV1abc?t=12")),
+        )
+        val input = base.copy(
+            generatedAtRaw = "2026-12-22 10:00:00",
+            sourceTimezone = "Asia/Shanghai",
+            videos = listOf(video),
+        )
+
+        assertEquals(input, MobileReportDecoder.decode(MobileReportEncoder.encode(input)))
+    }
+
+    @Test
+    fun preservesExplicitNullsForUnknownCollectionMetadata() {
+        val input = MobileReportDecoder.decode(MobileReportEncoderTestFixture.json.toByteArray(Charsets.UTF_8)).let { base ->
+            base.copy(
+                seriesNumber = null,
+                collectorStatus = "unknown",
+                completedVideos = null,
+                plannedVideos = null,
+                videos = listOf(base.videos.single().copy(durationSeconds = null, reportedTotal = null)),
+            )
+        }
+
+        assertEquals(input, MobileReportDecoder.decode(MobileReportEncoder.encode(input)))
+    }
+
+    @Test
+    fun encoderStillRejectsInvalidCompletionCounts() {
+        val input = MobileReportDecoder.decode(MobileReportEncoderTestFixture.json.toByteArray(Charsets.UTF_8))
+        assertThrows(MobileReportFormatException::class.java) {
+            MobileReportEncoder.encode(input.copy(completedVideos = null))
+        }
     }
 }
 

@@ -29,7 +29,8 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 internal fun isAllowedBilibiliApiPath(path: String): Boolean =
-    path.matches(Regex("^/[A-Za-z0-9_./-]+$")) && path.split('/').none { it == "." || it == ".." }
+    path.matches(Regex("^/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")) &&
+        path.split('/').none { it == "." || it == ".." }
 
 data class WeeklySeries(
     val number: Long,

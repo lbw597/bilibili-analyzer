@@ -66,16 +66,25 @@ class NativeReportFactoryTest {
 
     @Test
     fun missingSeriesAndFailedVideoDoNotClaimCompleteRun() {
-        val report = NativeReportFactory.build(null, emptyList(), plannedVideos = 2, completedVideos = 1)
+        val report = NativeReportFactory.build(null, emptyList(), plannedVideos = 2, completedVideos = 0)
         assertEquals("partial", report.collectorStatus)
         assertNull(report.seriesNumber)
-        assertEquals(1L, report.completedVideos)
+        assertEquals(0L, report.completedVideos)
+        assertEquals(2L, report.plannedVideos)
+        assertEquals(0L, report.summary.videos)
     }
 
     @Test
     fun completeRunRequiresMatchingVideoAnalyses() {
         assertThrows(IllegalArgumentException::class.java) {
             NativeReportFactory.build(null, emptyList(), plannedVideos = 2, completedVideos = 2)
+        }
+    }
+
+    @Test
+    fun partialRunRequiresMatchingVideoAnalyses() {
+        assertThrows(IllegalArgumentException::class.java) {
+            NativeReportFactory.build(null, emptyList(), plannedVideos = 2, completedVideos = 1)
         }
     }
 }

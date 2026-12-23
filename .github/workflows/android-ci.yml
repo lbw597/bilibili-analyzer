@@ -65,6 +65,16 @@ jobs:
             sleep $((attempt * 30))
           done
         working-directory: android
+      - name: Upload JVM test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bilibili-analyzer-android-test-reports
+          path: |
+            android/app/build/test-results/testDebugUnitTest/**
+            android/app/build/reports/tests/testDebugUnitTest/**
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Upload debug APK
         if: success()
         uses: actions/upload-artifact@v4
