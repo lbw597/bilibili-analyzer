@@ -53,7 +53,7 @@ jobs:
           for attempt in 1 2 3; do
             : > "$log_file"
             set +e
-            gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug 2>&1 | tee "$log_file"
+            ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug 2>&1 | tee "$log_file"
             status=${PIPESTATUS[0]}
             set -e
             if [ "$status" -eq 0 ]; then

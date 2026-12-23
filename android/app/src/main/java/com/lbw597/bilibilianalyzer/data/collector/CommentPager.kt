@@ -5,7 +5,11 @@ class CommentPager(
     private val source: CommentPageSource,
     private val requestExecutor: CollectorRequestExecutor = CollectorRequestExecutor(),
     private val pageLimiter: AdaptiveRateLimiter? = null,
+    private val checkpointStore: CommentPageCheckpointStore = EmptyCommentPageCheckpointStore,
+    private val workId: java.util.UUID? = null,
 ) {
+    private val checkpointWorkId = workId.takeUnless { checkpointStore === EmptyCommentPageCheckpointStore }
+
     suspend fun collectTimeOnly(
         oid: Long,
         maxPages: Int = DEFAULT_MAX_PAGES,
@@ -99,24 +103,28 @@ class CommentPager(
         maxPages: Int,
         onProgress: ((CommentProgress) -> Unit)?,
     ): ModeResult {
-        val commentsById = linkedMapOf<Long, CollectedComment>()
-        var cursor: Long? = null
-        var reportedTotal: Long? = null
-        var pages = 0
-        var endedExplicitly = false
+        val restored = checkpointWorkId?.let { checkpointStore.load(it, oid, commentType, sortMode) }
+        val commentsById = linkedMapOf<Long, CollectedComment>().apply {
+            restored?.comments?.forEach { put(it.rpid, it) }
+        }
+        var cursor: Long? = restored?.nextCursor
+        var reportedTotal: Long? = restored?.reportedTotal
+        var pages = restored?.pagesFetched ?: 0
+        var endedExplicitly = restored?.endedExplicitly ?: false
         var reason: CollectionIncompleteReason? = null
         var unavailable = false
 
-        while (pages < maxPages) {
+        while (!endedExplicitly && pages < maxPages) {
             if (pages > 0) pageLimiter?.waitBeforeNext()
             val page = try {
                 requestExecutor.execute(pageLimiter) {
                     source.fetchPage(oid, commentType, sortMode, cursor)
                 }
-            } catch (_: CollectorRequestException) {
+            } catch (failure: CollectorRequestException) {
                 throw CommentCollectionIncompleteException(
                     CollectionIncompleteReason.RETRIES_EXHAUSTED,
                     commentsById.size,
+                    requestFailure = failure.failure,
                 )
             }
             if (page.unavailable && commentsById.isEmpty()) {
@@ -141,10 +149,35 @@ class CommentPager(
                 reason = CollectionIncompleteReason.DUPLICATE_PAGE
                 break
             }
+            val pageCursor = page.cursor
+            val next = pageCursor?.next
+            val pageEnded = pageCursor?.isEnd == true
+            val canAdvance = next != null && next > 0 && next != cursor
+            val durableNext = if (pageEnded) null else next?.takeIf { it > 0 }
+            if ((pageEnded || canAdvance) && checkpointWorkId != null) {
+                val saved = checkpointStore.save(
+                    checkpointWorkId,
+                    oid,
+                    commentType,
+                    sortMode,
+                    CommentPageCheckpoint(
+                        nextCursor = durableNext,
+                        reportedTotal = reportedTotal,
+                        pagesFetched = pages,
+                        endedExplicitly = pageEnded,
+                        comments = commentsById.values.sortedByDescending { it.ctime },
+                    ),
+                )
+                if (!saved) {
+                    throw CommentCollectionIncompleteException(
+                        CollectionIncompleteReason.CHECKPOINT_WRITE_FAILED,
+                        commentsById.size,
+                    )
+                }
+            }
             onProgress?.invoke(CommentProgress(commentsById.size, reportedTotal ?: 0, sortMode))
 
-            val pageCursor = page.cursor
-            if (pageCursor?.isEnd == true) {
+            if (pageEnded) {
                 endedExplicitly = true
                 break
             }
@@ -152,7 +185,6 @@ class CommentPager(
                 reason = CollectionIncompleteReason.CURSOR_MISSING
                 break
             }
-            val next = pageCursor.next
             if (next == null || next <= 0) {
                 reason = CollectionIncompleteReason.CURSOR_MISSING
                 break

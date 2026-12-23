@@ -655,8 +655,12 @@ private fun NativeHome(
                 Button(onClick = onSaveSession, enabled = !busy) { Text("加密保存") }
                 Button(onClick = onClearSession, enabled = !busy) { Text("退出") }
                 Button(onClick = onCheckLogin, enabled = !busy) { Text("检查登录") }
-                Button(onClick = onStartQrLogin, enabled = !busy) { Text("扫码登录") }
             }
+            Button(
+                onClick = onStartQrLogin,
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("扫码登录", maxLines = 1) }
             Text(loginStatus)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = onFetchSeries, enabled = !busy) { Text("读取每周必看") }
@@ -701,6 +705,10 @@ private fun NativeHome(
                 }
                 OutlinedTextField(value = maxVideos, onValueChange = onMaxVideosChanged,
                     label = { Text("最多视频数（1–200）") }, enabled = !busy, singleLine = true)
+                if (mode == NativeCollectionMode.FULL) {
+                    Text("完整采集每个排序最多保留 20,000 条评论；达到本机存储上限时停止当前视频。",
+                        style = MaterialTheme.typography.bodySmall)
+                }
                 Button(onClick = onCollect, enabled = !busy) { Text("开始采集、分析并保存") }
             }
             items(videos, key = { "video-" + it.aid }) { item ->

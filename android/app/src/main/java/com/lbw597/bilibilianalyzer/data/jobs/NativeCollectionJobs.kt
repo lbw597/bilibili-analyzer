@@ -29,7 +29,12 @@ import com.lbw597.bilibilianalyzer.data.analytics.NativeReportFactory
 import com.lbw597.bilibilianalyzer.data.analytics.VideoAnalyzer
 import com.lbw597.bilibilianalyzer.data.collector.AdaptiveRateLimiter
 import com.lbw597.bilibilianalyzer.data.collector.CommentCollectionIncompleteException
+import com.lbw597.bilibilianalyzer.data.collector.CollectionIncompleteReason
+import com.lbw597.bilibilianalyzer.data.collector.CollectorRequestFailure
 import com.lbw597.bilibilianalyzer.data.collector.CommentPager
+import com.lbw597.bilibilianalyzer.data.collector.CommentPageCheckpointStore
+import com.lbw597.bilibilianalyzer.data.collector.EmptyCommentPageCheckpointStore
+import com.lbw597.bilibilianalyzer.data.collector.FileCommentPageCheckpointStore
 import com.lbw597.bilibilianalyzer.data.collector.DanmakuSegmentCheckpointStore
 import com.lbw597.bilibilianalyzer.data.collector.EmptyDanmakuSegmentCheckpointStore
 import com.lbw597.bilibilianalyzer.data.collector.FileDanmakuSegmentCheckpointStore
@@ -338,7 +343,15 @@ class NativeCollectionRunner(
 
     private fun classify(error: Throwable): NativeCollectionFailure = when (error) {
         is InvalidCollectionRequestException -> NativeCollectionFailure.INVALID_REQUEST
-        is CommentCollectionIncompleteException -> NativeCollectionFailure.COLLECTION_INCOMPLETE
+        is CommentCollectionIncompleteException -> when (error.reason) {
+            CollectionIncompleteReason.RETRIES_EXHAUSTED -> when (error.requestFailure) {
+                CollectorRequestFailure.TRANSPORT -> NativeCollectionFailure.NETWORK
+                CollectorRequestFailure.RATE_LIMIT_412, CollectorRequestFailure.BLOCKED_403 -> NativeCollectionFailure.RATE_LIMITED
+                null -> NativeCollectionFailure.COLLECTION_INCOMPLETE
+            }
+            CollectionIncompleteReason.CHECKPOINT_WRITE_FAILED -> NativeCollectionFailure.STORAGE
+            else -> NativeCollectionFailure.COLLECTION_INCOMPLETE
+        }
         is BilibiliApiException -> when (error.kind) {
             BilibiliFailureKind.AUTHENTICATION -> NativeCollectionFailure.AUTHENTICATION
             BilibiliFailureKind.RATE_LIMITED -> NativeCollectionFailure.RATE_LIMITED
@@ -389,6 +402,7 @@ class BilibiliNativeCollectionBackend(
     private val danmakuLimiter: AdaptiveRateLimiter = AdaptiveRateLimiter.danmaku(),
     private val danmakuCheckpointStore: DanmakuSegmentCheckpointStore = EmptyDanmakuSegmentCheckpointStore,
     private val segmentWorkId: UUID? = null,
+    private val commentCheckpointStore: CommentPageCheckpointStore = EmptyCommentPageCheckpointStore,
 ) : NativeCollectionBackend {
     private val commentSource = BilibiliCommentPageSource(api)
     private val danmakuSource = BilibiliDanmakuSource(api, checkpointStore = danmakuCheckpointStore)
@@ -422,7 +436,12 @@ class BilibiliNativeCollectionBackend(
         onStage("details")
         val details = api.fetchVideoDetails(aid = video.aid)
         onStage("comments")
-        val pager = CommentPager(commentSource, pageLimiter = commentsLimiter)
+        val pager = CommentPager(
+            commentSource,
+            pageLimiter = commentsLimiter,
+            checkpointStore = commentCheckpointStore,
+            workId = segmentWorkId,
+        )
         val collection = when (strategy) {
             NativeCommentStrategy.TIME -> pager.collectTimeOnly(video.aid)
             NativeCommentStrategy.MAXIMIZED -> pager.collectMaximized(video.aid)
@@ -435,11 +454,14 @@ class BilibiliNativeCollectionBackend(
         }
         val danmaku = rawDanmaku.map { AnalysisDanmaku(it.progress, it.mode.toInt(), it.color.toInt(), it.pool.toInt(), it.content) }
         val duration = details.durationSeconds.takeIf { it > 0 } ?: video.durationSeconds
-        return CollectedVideoAnalysis(
+        val analysis = CollectedVideoAnalysis(
             video.copy(durationSeconds = duration),
             VideoAnalyzer.analyze(comments, danmaku, duration, details.ownerMid),
             collection,
         )
+        // Keep comment cursors until the Worker has persisted the final report. Clearing here
+        // loses the completed comment pages if the process dies before the Runner saves a video.
+        return analysis
     }
 
     private suspend fun collectDanmaku(video: WeeklyVideo, details: BilibiliVideoDetails, onStage: suspend (String) -> Unit) = buildList {
@@ -515,8 +537,12 @@ object NativeCollectionJobs {
         val checkpointStore = FileNativeCollectionCheckpointStore(
             File(appContext.filesDir, "collection-checkpoints"),
         )
+        val commentCheckpointStore = FileCommentPageCheckpointStore(
+            File(appContext.filesDir, "comment-page-checkpoints"),
+        )
         segmentCheckpointStore.cancel(workId)
-        clearExplicitCancellationCheckpoints(segmentCheckpointStore, checkpointStore, workId)
+        commentCheckpointStore.cancel(workId)
+        clearExplicitCancellationCheckpoints(segmentCheckpointStore, checkpointStore, workId, commentCheckpointStore)
         WorkManager.getInstance(appContext).cancelWorkById(workId)
     }
 
@@ -565,9 +591,13 @@ internal fun clearExplicitCancellationCheckpoints(
     segmentStore: FileDanmakuSegmentCheckpointStore,
     nativeStore: NativeCollectionCheckpointStore,
     workId: UUID,
+    commentStore: CommentPageCheckpointStore? = null,
 ): Boolean {
-    if (!segmentStore.isExplicitlyCancelled(workId)) return false
-    segmentStore.clear(workId)
+    val segmentCancelled = segmentStore.isExplicitlyCancelled(workId)
+    val commentsCancelled = commentStore?.isExplicitlyCancelled(workId) == true
+    if (!segmentCancelled && !commentsCancelled) return false
+    if (segmentCancelled) segmentStore.clear(workId)
+    if (commentsCancelled) commentStore?.clear(workId)
     clearNativeCheckpointOnExplicitCancel(nativeStore, workId)
     return true
 }
@@ -580,19 +610,24 @@ class NativeCollectionWorker(context: Context, private val workerParameters: and
         val checkpointStore = FileNativeCollectionCheckpointStore(
             File(applicationContext.filesDir, "collection-checkpoints"),
         )
+        val commentCheckpointStore = FileCommentPageCheckpointStore(
+            File(applicationContext.filesDir, "comment-page-checkpoints"),
+        )
         val request = try { NativeCollectionJobs.requestFrom(inputData) } catch (_: RuntimeException) {
             segmentCheckpointStore.clear(workerParameters.id)
             runCatching { checkpointStore.clear(workerParameters.id) }
+            commentCheckpointStore.clear(workerParameters.id)
             return Result.failure(workDataOf(NativeCollectionJobs.OUTPUT_FAILURE to NativeCollectionFailure.INVALID_REQUEST.name))
         }
         try {
             setForeground(foregroundInfo(NativeCollectionProgress(0, request.maxVideos, 0, "starting")))
         } catch (cancelled: CancellationException) {
-            clearExplicitCancellationCheckpoints(segmentCheckpointStore, checkpointStore, workerParameters.id)
+            clearExplicitCancellationCheckpoints(segmentCheckpointStore, checkpointStore, workerParameters.id, commentCheckpointStore)
             throw cancelled
         } catch (_: Exception) {
             segmentCheckpointStore.clear(workerParameters.id)
             runCatching { checkpointStore.clear(workerParameters.id) }
+            commentCheckpointStore.clear(workerParameters.id)
             return Result.failure(workDataOf(NativeCollectionJobs.OUTPUT_FAILURE to NativeCollectionFailure.STORAGE.name))
         }
         val credential = try {
@@ -600,6 +635,7 @@ class NativeCollectionWorker(context: Context, private val workerParameters: and
         } catch (_: Exception) {
             segmentCheckpointStore.clear(workerParameters.id)
             runCatching { checkpointStore.clear(workerParameters.id) }
+            commentCheckpointStore.clear(workerParameters.id)
             return Result.failure(workDataOf(NativeCollectionJobs.OUTPUT_FAILURE to NativeCollectionFailure.AUTHENTICATION.name))
         }
         val store = MobileReportStore(File(applicationContext.filesDir, "mobile-reports"))
@@ -608,6 +644,7 @@ class NativeCollectionWorker(context: Context, private val workerParameters: and
                 api = BilibiliApi(credential),
                 danmakuCheckpointStore = segmentCheckpointStore,
                 segmentWorkId = workerParameters.id,
+                commentCheckpointStore = commentCheckpointStore,
             ),
             sink = { report -> store.save(MobileReportEncoder.encode(report)).storageKey },
             checkpointStore = checkpointStore,
@@ -631,15 +668,16 @@ class NativeCollectionWorker(context: Context, private val workerParameters: and
             }
         } catch (cancelled: CancellationException) {
             // Preserve resume state for system stops. Explicit user cancellation is tombstoned in the segment store.
-            clearExplicitCancellationCheckpoints(segmentCheckpointStore, checkpointStore, workerParameters.id)
+            clearExplicitCancellationCheckpoints(segmentCheckpointStore, checkpointStore, workerParameters.id, commentCheckpointStore)
             throw cancelled
         } catch (_: Exception) {
             // Unexpected terminal failures do not retry, so discard their segment cache.
             segmentCheckpointStore.clear(workerParameters.id)
             runCatching { checkpointStore.clear(workerParameters.id) }
+            commentCheckpointStore.clear(workerParameters.id)
             return Result.failure(workDataOf(NativeCollectionJobs.OUTPUT_FAILURE to NativeCollectionFailure.UNKNOWN.name))
         }
-        if (clearExplicitCancellationCheckpoints(segmentCheckpointStore, checkpointStore, workerParameters.id)) {
+        if (clearExplicitCancellationCheckpoints(segmentCheckpointStore, checkpointStore, workerParameters.id, commentCheckpointStore)) {
             return Result.failure(workDataOf(NativeCollectionJobs.OUTPUT_FAILURE to NativeCollectionFailure.CANCELLED.name))
         }
         val retryable = shouldRetryNativeCollection(result.failure, runAttemptCount)
@@ -659,10 +697,12 @@ class NativeCollectionWorker(context: Context, private val workerParameters: and
                 result.plannedVideos,
             )
         ) {
+            commentCheckpointStore.clear(workerParameters.id)
             Result.success(output)
         } else if (retryable) Result.retry() else {
             segmentCheckpointStore.clear(workerParameters.id)
             clearNativeCheckpointOnExplicitCancel(checkpointStore, workerParameters.id)
+            commentCheckpointStore.clear(workerParameters.id)
             Result.failure(output)
         }
     }

@@ -5,12 +5,20 @@ import com.lbw597.bilibilianalyzer.data.analytics.CollectedVideoAnalysis
 import com.lbw597.bilibilianalyzer.data.analytics.VideoAnalyzer
 import com.lbw597.bilibilianalyzer.data.collector.CommentCollectionResult
 import com.lbw597.bilibilianalyzer.data.collector.CommentCollectionStrategy
+import com.lbw597.bilibilianalyzer.data.collector.CommentCollectionIncompleteException
+import com.lbw597.bilibilianalyzer.data.collector.CollectionIncompleteReason
+import com.lbw597.bilibilianalyzer.data.collector.CollectorRequestFailure
+import com.lbw597.bilibilianalyzer.data.collector.CommentPageCheckpoint
+import com.lbw597.bilibilianalyzer.data.collector.FileCommentPageCheckpointStore
 import com.lbw597.bilibilianalyzer.data.collector.CollectionCompleteness
 import com.lbw597.bilibilianalyzer.data.collector.CollectedDanmaku
 import com.lbw597.bilibilianalyzer.data.collector.FileDanmakuSegmentCheckpointStore
 import com.lbw597.bilibilianalyzer.data.collector.DanmakuSegmentCheckpointStore
 import com.lbw597.bilibilianalyzer.data.remote.WeeklySeries
 import com.lbw597.bilibilianalyzer.data.remote.WeeklyVideo
+import com.lbw597.bilibilianalyzer.data.remote.BilibiliApi
+import com.lbw597.bilibilianalyzer.data.remote.BilibiliApiTransport
+import com.lbw597.bilibilianalyzer.data.remote.BilibiliHttpResponse
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -215,6 +223,38 @@ class NativeCollectionJobsTest {
     }
 
     @Test
+    fun explicitCancellationTombstoneClearsCommentPageCheckpointButSystemStopPreservesIt() {
+        val workId = UUID.randomUUID()
+        val temp = Files.createTempDirectory("explicit-comment-cancel-test").toFile()
+        try {
+            val segments = FileDanmakuSegmentCheckpointStore(temp.resolve("segments"))
+            val native = RecordingNativeCheckpointStore()
+            val comments = FileCommentPageCheckpointStore(temp.resolve("comments"))
+            val checkpoint = CommentPageCheckpoint(
+                nextCursor = 10,
+                reportedTotal = 2,
+                pagesFetched = 1,
+                endedExplicitly = false,
+                comments = listOf(com.lbw597.bilibilianalyzer.data.collector.CollectedComment(
+                    1, 100, 20, "name", "synthetic", 1, 1, 0,
+                )),
+            )
+            assertTrue(comments.save(workId, 100, 1, 2, checkpoint))
+
+            assertFalse(clearExplicitCancellationCheckpoints(segments, native, workId, comments))
+            assertEquals(checkpoint.comments.single().content,
+                comments.load(workId, 100, 1, 2)?.comments?.single()?.content)
+
+            comments.cancel(workId)
+            assertTrue(clearExplicitCancellationCheckpoints(segments, native, workId, comments))
+            assertNull(comments.load(workId, 100, 1, 2))
+            assertEquals(listOf(workId), native.cleared)
+        } finally {
+            temp.deleteRecursively()
+        }
+    }
+
+    @Test
     fun onlyNetworkAndRateLimitFailuresRetryAtMostThreeTotalAttempts() {
         assertTrue(shouldRetryNativeCollection(NativeCollectionFailure.NETWORK, runAttemptCount = 0))
         assertTrue(shouldRetryNativeCollection(NativeCollectionFailure.RATE_LIMITED, runAttemptCount = 1))
@@ -258,6 +298,59 @@ class NativeCollectionJobsTest {
     }
 
     @Test
+    fun exhaustedCommentTransportAndRateLimitsKeepTheirRetryableFailureTypes() = runBlocking {
+        val cases = listOf(
+            CollectorRequestFailure.TRANSPORT to NativeCollectionFailure.NETWORK,
+            CollectorRequestFailure.RATE_LIMIT_412 to NativeCollectionFailure.RATE_LIMITED,
+            CollectorRequestFailure.BLOCKED_403 to NativeCollectionFailure.RATE_LIMITED,
+        )
+        for ((requestFailure, expected) in cases) {
+            val error = CommentCollectionIncompleteException(
+                CollectionIncompleteReason.RETRIES_EXHAUSTED, 1, requestFailure,
+            )
+            val result = NativeCollectionRunner(FakeBackend(collectionError = error)) { "partial-key" }
+                .run(NativeCollectionRequest(null, 1, NativeCommentStrategy.FULL, directAid = 8))
+            assertEquals(expected, result.failure)
+            assertTrue(shouldRetryNativeCollection(result.failure, runAttemptCount = 0))
+        }
+        val storageError = CommentCollectionIncompleteException(CollectionIncompleteReason.CHECKPOINT_WRITE_FAILED, 1)
+        val storageResult = NativeCollectionRunner(FakeBackend(collectionError = storageError)) { "partial-key" }
+            .run(NativeCollectionRequest(null, 1, NativeCommentStrategy.FULL, directAid = 8))
+        assertEquals(NativeCollectionFailure.STORAGE, storageResult.failure)
+        assertFalse(shouldRetryNativeCollection(storageResult.failure, runAttemptCount = 0))
+    }
+
+    @Test
+    fun backendKeepsCompletedCommentPagesUntilTheWorkerHasPersistedTheReport() = runBlocking {
+        val workId = UUID.randomUUID()
+        val temp = Files.createTempDirectory("backend-comment-checkpoint-retention-test").toFile()
+        try {
+            val comments = FileCommentPageCheckpointStore(temp)
+            val checkpoint = CommentPageCheckpoint(null, 0, 1, true, emptyList())
+            assertTrue(comments.save(workId, 100, 1, 2, checkpoint))
+            val transport = BilibiliApiTransport { path, _, _ ->
+                BilibiliHttpResponse(200, when (path) {
+                    "/x/frontend/finger/spi" -> """{"code":0,"data":{"b_3":"synthetic-device"}}"""
+                    "/x/web-interface/nav" -> """{"code":0,"data":{"wbi_img":{"img_url":"https://i0.hdslb.com/abcdefghijklmnopqrstuvwxyz123456.png","sub_url":"https://i0.hdslb.com/ZYXWVUTSRQPONMLKJIHGFEDCBA654321.png"}}}"""
+                    "/x/web-interface/view" -> """{"code":0,"data":{"aid":100,"bvid":"BV1100","title":"synthetic","duration":0,"owner":{"mid":9,"name":"synthetic"},"stat":{},"pages":[]}}"""
+                    else -> throw AssertionError("Unexpected endpoint: $path")
+                })
+            }
+            val backend = BilibiliNativeCollectionBackend(
+                BilibiliApi(null, transport), segmentWorkId = workId, commentCheckpointStore = comments,
+            )
+            val video = WeeklyVideo(100, "BV1100", 0, "synthetic", "synthetic", 9,
+                0, 0, 0, 0, 0, 0, 0, 0, "", 0)
+
+            backend.collectVideo(video, NativeCommentStrategy.FULL) { }
+
+            assertEquals(checkpoint, FileCommentPageCheckpointStore(temp).load(workId, 100, 1, 2))
+        } finally {
+            temp.deleteRecursively()
+        }
+    }
+
+    @Test
     fun progressNeverExposesSecretOrCommentText() = runBlocking {
         val progress = mutableListOf<NativeCollectionProgress>()
         NativeCollectionRunner(FakeBackend()) { "progress-key" }
@@ -267,7 +360,11 @@ class NativeCollectionJobsTest {
         assertTrue(progress.all { it.completedVideos in 0..it.plannedVideos })
     }
 
-    private class FakeBackend(private val failAid: Long? = null, private val cancelAid: Long? = null) : NativeCollectionBackend {
+    private class FakeBackend(
+        private val failAid: Long? = null,
+        private val cancelAid: Long? = null,
+        private val collectionError: Exception? = null,
+    ) : NativeCollectionBackend {
         var seriesCalls = 0
         val directRequests = mutableListOf<Long>()
         val collected = mutableListOf<Long>()
@@ -279,6 +376,7 @@ class NativeCollectionJobsTest {
             collected += video.aid
             if (video.aid == failAid) throw IOException("unexposed transport failure")
             if (video.aid == cancelAid) throw CancellationException("unexposed cancellation")
+            collectionError?.let { throw it }
             onStage("comments")
             return CollectedVideoAnalysis(video, VideoAnalyzer.analyze(emptyList(), emptyList(), 120),
                 CommentCollectionResult(emptyList(), 0, CommentCollectionStrategy.TIME, CollectionCompleteness.COMPLETE, emptyList()))

@@ -62,6 +62,7 @@ enum class CollectionIncompleteReason {
     API_ERROR,
     RETRIES_EXHAUSTED,
     LOW_COVERAGE,
+    CHECKPOINT_WRITE_FAILED,
 }
 
 data class CommentModeStats(
@@ -87,6 +88,7 @@ data class CommentCollectionResult(
 class CommentCollectionIncompleteException(
     val reason: CollectionIncompleteReason,
     val collectedCount: Int,
+    val requestFailure: CollectorRequestFailure? = null,
 ) : IllegalStateException("Comment collection incomplete: $reason ($collectedCount collected)")
 
 enum class CollectorRequestFailure { RATE_LIMIT_412, BLOCKED_403, TRANSPORT }

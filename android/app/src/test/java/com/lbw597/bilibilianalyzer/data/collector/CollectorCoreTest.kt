@@ -9,6 +9,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.file.Files
+import java.util.UUID
 
 class CollectorCoreTest {
     @Test
@@ -93,6 +95,155 @@ class CollectorCoreTest {
         assertEquals(CollectionCompleteness.PARTIAL, result.completeness)
         assertEquals(CollectionIncompleteReason.PAGE_LIMIT_REACHED, result.modeStats.single().incompleteReason)
         assertFalse(result.modeStats.single().endedByExplicitCursor)
+    }
+
+    @Test
+    fun pageCheckpointRestoresCursorAndCommentsAfterPagerRecreation() = runBlocking {
+        val workId = UUID.randomUUID()
+        val root = Files.createTempDirectory("comment-pager-resume-test").toFile()
+        try {
+            val store = FileCommentPageCheckpointStore(root)
+            val firstComment = comment(101, oid = 9001, content = "first-page")
+            val firstCalls = mutableListOf<Long?>()
+            val interrupted = CommentPageSource { _, _, _, cursor ->
+                firstCalls += cursor
+                if (cursor == null) CommentPage(
+                    replies = listOf(firstComment),
+                    reportedTotal = 2,
+                    cursor = CommentCursor(11, false, true, 2),
+                ) else throw CollectorRequestException(CollectorRequestFailure.TRANSPORT)
+            }
+            val failure = assertThrows(CommentCollectionIncompleteException::class.java) {
+                runBlocking {
+                    CommentPager(
+                        interrupted,
+                        requestExecutor = CollectorRequestExecutor(CollectorSleeper { }),
+                        checkpointStore = store,
+                        workId = workId,
+                    ).collectFull(9001)
+                }
+            }
+            assertEquals(CollectionIncompleteReason.RETRIES_EXHAUSTED, failure.reason)
+            assertEquals(CollectorRequestFailure.TRANSPORT, failure.requestFailure)
+            assertEquals(listOf(null) + List(CollectorRetryPolicy.MAX_NETWORK_RETRIES + 1) { 11L }, firstCalls)
+
+            val resumedCalls = mutableListOf<Long?>()
+            val resumed = CommentPageSource { _, _, _, cursor ->
+                resumedCalls += cursor
+                assertEquals(11L, cursor)
+                CommentPage(
+                    replies = listOf(comment(102, oid = 9001, content = "second-page")),
+                    reportedTotal = 2,
+                    cursor = CommentCursor(0, true, false, 2),
+                )
+            }
+            val result = CommentPager(
+                resumed,
+                checkpointStore = FileCommentPageCheckpointStore(root),
+                workId = workId,
+            ).collectFull(9001)
+
+            assertEquals(listOf(11L), resumedCalls)
+            assertEquals(listOf("second-page", "first-page"), result.comments.map { it.content })
+            assertEquals(2, result.modeStats.single().pagesFetched)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun endedCheckpointDoesNotRestartFromTheFirstCommentPage() = runBlocking {
+        val workId = UUID.randomUUID()
+        val root = Files.createTempDirectory("comment-pager-ended-test").toFile()
+        try {
+            val store = FileCommentPageCheckpointStore(root)
+            val saved = CommentPageCheckpoint(
+                nextCursor = null,
+                reportedTotal = 1,
+                pagesFetched = 1,
+                endedExplicitly = true,
+                comments = listOf(comment(103, oid = 9001)),
+            )
+            assertTrue(store.save(workId, 9001, 1, 2, saved))
+            var requests = 0
+            val source = CommentPageSource { _, _, _, _ ->
+                requests++
+                throw AssertionError("Ended checkpoint must not fetch another page")
+            }
+
+            val result = CommentPager(source, checkpointStore = store, workId = workId).collectFull(9001)
+
+            assertEquals(0, requests)
+            assertEquals(listOf(103L), result.comments.map { it.rpid })
+            assertEquals(CollectionCompleteness.COMPLETE, result.completeness)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun duplicateEndedPageDoesNotAdvanceTheDurableCursor() = runBlocking {
+        val workId = UUID.randomUUID()
+        val root = Files.createTempDirectory("comment-pager-duplicate-ended-test").toFile()
+        try {
+            val store = FileCommentPageCheckpointStore(root)
+            val repeated = comment(104, oid = 9001)
+            val source = QueuePageSource(listOf(
+                Triple(2, null, CommentPage(replies = listOf(repeated), reportedTotal = 2,
+                    cursor = CommentCursor(11, false, true, 2))),
+                Triple(2, 11L, CommentPage(replies = listOf(repeated), reportedTotal = 2,
+                    cursor = CommentCursor(0, true, false, 2))),
+            ))
+
+            val failure = assertThrows(CommentCollectionIncompleteException::class.java) {
+                runBlocking { CommentPager(source, checkpointStore = store, workId = workId).collectFull(9001) }
+            }
+
+            assertEquals(CollectionIncompleteReason.DUPLICATE_PAGE, failure.reason)
+            val durable = FileCommentPageCheckpointStore(root).load(workId, 9001, 1, 2)!!
+            assertEquals(11L, durable.nextCursor)
+            assertEquals(1, durable.pagesFetched)
+            assertFalse(durable.endedExplicitly)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun emptyCheckpointStoreDisablesPersistenceEvenWithAnExistingWorkId() = runBlocking {
+        val source = QueuePageSource(listOf(
+            Triple(2, null, CommentPage(replies = listOf(comment(106, oid = 9001)), reportedTotal = 1,
+                cursor = CommentCursor(0, true, true, 1))),
+        ))
+
+        val result = CommentPager(source, workId = UUID.randomUUID()).collectFull(9001)
+
+        assertEquals(CollectionCompleteness.COMPLETE, result.completeness)
+        assertEquals(listOf(106L), result.comments.map { it.rpid })
+        assertEquals(1, source.calls.size)
+    }
+
+    @Test
+    fun checkpointWriteFailureStopsBeforeFetchingTheNextPage() = runBlocking {
+        val source = QueuePageSource(listOf(
+            Triple(2, null, CommentPage(replies = listOf(comment(105, oid = 9001)), reportedTotal = 2,
+                cursor = CommentCursor(11, false, true, 2))),
+        ))
+
+        val rejectingStore = object : CommentPageCheckpointStore by EmptyCommentPageCheckpointStore {
+            override fun save(
+                workId: UUID, videoAid: Long, commentType: Int, sortMode: Int, checkpoint: CommentPageCheckpoint,
+            ) = false
+        }
+        val failure = assertThrows(CommentCollectionIncompleteException::class.java) {
+            runBlocking {
+                CommentPager(source, checkpointStore = rejectingStore, workId = UUID.randomUUID())
+                    .collectFull(9001)
+            }
+        }
+
+        assertEquals(CollectionIncompleteReason.CHECKPOINT_WRITE_FAILED, failure.reason)
+        assertEquals(1, source.calls.size)
     }
 
     @Test
