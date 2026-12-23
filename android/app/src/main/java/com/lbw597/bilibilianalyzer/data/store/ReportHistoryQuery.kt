@@ -29,9 +29,14 @@ fun queryReportHistory(
         val timestampOrder = when {
             leftInstant == null && rightInstant != null -> 1
             leftInstant != null && rightInstant == null -> -1
-            leftInstant == null -> 0
-            query.sortOrder == ReportHistorySortOrder.NEWEST_FIRST -> rightInstant.compareTo(leftInstant)
-            else -> leftInstant.compareTo(rightInstant)
+            leftInstant != null && rightInstant != null -> {
+                if (query.sortOrder == ReportHistorySortOrder.NEWEST_FIRST) {
+                    rightInstant.compareTo(leftInstant)
+                } else {
+                    leftInstant.compareTo(rightInstant)
+                }
+            }
+            else -> 0
         }
         if (timestampOrder != 0) timestampOrder else left.storageKey.compareTo(right.storageKey)
     }
