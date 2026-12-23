@@ -67,7 +67,7 @@ class CollectorCoreTest {
                 cursor = CommentCursor(0, true, true, 18))),
         ))
 
-        val result = CommentPager(source).collectMaximized(maxPagesPerMode = 3)
+        val result = CommentPager(source).collectMaximized(oid = 42, maxPagesPerMode = 3)
 
         assertEquals(CommentCollectionStrategy.MAXIMIZED, result.strategy)
         assertEquals(CollectionCompleteness.PARTIAL, result.completeness)

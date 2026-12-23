@@ -224,6 +224,14 @@ class NativeCollectionRunner(
     private val checkpointStore: NativeCollectionCheckpointStore = EmptyNativeCollectionCheckpointStore,
     private val workId: UUID? = null,
 ) {
+    /** Keeps the original trailing-sink construction source-compatible for callers without checkpoints. */
+    constructor(
+        backend: NativeCollectionBackend,
+        checkpointStore: NativeCollectionCheckpointStore = EmptyNativeCollectionCheckpointStore,
+        workId: UUID? = null,
+        sink: NativeCollectionReportSink,
+    ) : this(backend, sink, checkpointStore, workId)
+
     suspend fun run(request: NativeCollectionRequest, onProgress: suspend (NativeCollectionProgress) -> Unit = {}): NativeCollectionResult {
         var series: WeeklySeries? = null
         var videos = emptyList<WeeklyVideo>()
