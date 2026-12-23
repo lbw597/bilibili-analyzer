@@ -7,6 +7,7 @@ import com.lbw597.bilibilianalyzer.data.collector.CommentCollectionResult
 import com.lbw597.bilibilianalyzer.data.collector.CommentCollectionStrategy
 import com.lbw597.bilibilianalyzer.data.collector.CollectionCompleteness
 import com.lbw597.bilibilianalyzer.data.collector.CollectedDanmaku
+import com.lbw597.bilibilianalyzer.data.collector.FileDanmakuSegmentCheckpointStore
 import com.lbw597.bilibilianalyzer.data.collector.DanmakuSegmentCheckpointStore
 import com.lbw597.bilibilianalyzer.data.remote.WeeklySeries
 import com.lbw597.bilibilianalyzer.data.remote.WeeklyVideo
@@ -198,6 +199,22 @@ class NativeCollectionJobsTest {
     }
 
     @Test
+    fun explicitCancellationClearsNativeCheckpointEvenIfWorkerHasNotStarted() {
+        val workId = UUID.randomUUID()
+        val temp = Files.createTempDirectory("explicit-cancel-checkpoint-test").toFile()
+        try {
+            val segments = FileDanmakuSegmentCheckpointStore(temp)
+            val native = RecordingNativeCheckpointStore()
+            segments.cancel(workId)
+
+            assertTrue(clearExplicitCancellationCheckpoints(segments, native, workId))
+            assertEquals(listOf(workId), native.cleared)
+        } finally {
+            temp.deleteRecursively()
+        }
+    }
+
+    @Test
     fun onlyNetworkAndRateLimitFailuresRetryAtMostThreeTotalAttempts() {
         assertTrue(shouldRetryNativeCollection(NativeCollectionFailure.NETWORK, runAttemptCount = 0))
         assertTrue(shouldRetryNativeCollection(NativeCollectionFailure.RATE_LIMITED, runAttemptCount = 1))
@@ -283,6 +300,14 @@ class NativeCollectionJobsTest {
         val cleared = mutableListOf<UUID>()
         override fun load(workId: UUID, videoAid: Long, cid: Long, segmentIndex: Int): List<CollectedDanmaku>? = null
         override fun save(workId: UUID, videoAid: Long, cid: Long, segmentIndex: Int, items: List<CollectedDanmaku>) = true
+        override fun clear(workId: UUID) { cleared += workId }
+        override fun cancel(workId: UUID) { cleared += workId }
+    }
+
+    private class RecordingNativeCheckpointStore : NativeCollectionCheckpointStore {
+        val cleared = mutableListOf<UUID>()
+        override fun load(workId: UUID, fingerprint: String): NativeCollectionCheckpoint? = null
+        override fun save(workId: UUID, checkpoint: NativeCollectionCheckpoint) = Unit
         override fun clear(workId: UUID) { cleared += workId }
     }
 }

@@ -509,8 +509,14 @@ object NativeCollectionJobs {
 
     fun cancel(context: Context, workId: UUID) {
         val appContext = context.applicationContext
-        FileDanmakuSegmentCheckpointStore(File(appContext.filesDir, "danmaku-segment-checkpoints")).cancel(workId)
-        runCatching { FileNativeCollectionCheckpointStore(File(appContext.filesDir, "collection-checkpoints")).clear(workId) }
+        val segmentCheckpointStore = FileDanmakuSegmentCheckpointStore(
+            File(appContext.filesDir, "danmaku-segment-checkpoints"),
+        )
+        val checkpointStore = FileNativeCollectionCheckpointStore(
+            File(appContext.filesDir, "collection-checkpoints"),
+        )
+        segmentCheckpointStore.cancel(workId)
+        clearExplicitCancellationCheckpoints(segmentCheckpointStore, checkpointStore, workId)
         WorkManager.getInstance(appContext).cancelWorkById(workId)
     }
 
@@ -546,6 +552,26 @@ internal fun clearDanmakuSegmentCheckpointOnSuccess(
     return true
 }
 
+/** Explicit user cancellation owns cleanup even when WorkManager has not started the worker yet. */
+internal fun clearNativeCheckpointOnExplicitCancel(
+    store: NativeCollectionCheckpointStore,
+    workId: UUID,
+) {
+    runCatching { store.clear(workId) }
+}
+
+/** Handles the race where cancellation happens while a worker is writing a checkpoint. */
+internal fun clearExplicitCancellationCheckpoints(
+    segmentStore: FileDanmakuSegmentCheckpointStore,
+    nativeStore: NativeCollectionCheckpointStore,
+    workId: UUID,
+): Boolean {
+    if (!segmentStore.isExplicitlyCancelled(workId)) return false
+    segmentStore.clear(workId)
+    clearNativeCheckpointOnExplicitCancel(nativeStore, workId)
+    return true
+}
+
 class NativeCollectionWorker(context: Context, private val workerParameters: androidx.work.WorkerParameters) : CoroutineWorker(context, workerParameters) {
     override suspend fun doWork(): Result {
         val segmentCheckpointStore = FileDanmakuSegmentCheckpointStore(
@@ -562,10 +588,7 @@ class NativeCollectionWorker(context: Context, private val workerParameters: and
         try {
             setForeground(foregroundInfo(NativeCollectionProgress(0, request.maxVideos, 0, "starting")))
         } catch (cancelled: CancellationException) {
-            if (segmentCheckpointStore.isExplicitlyCancelled(workerParameters.id)) {
-                segmentCheckpointStore.clear(workerParameters.id)
-                runCatching { checkpointStore.clear(workerParameters.id) }
-            }
+            clearExplicitCancellationCheckpoints(segmentCheckpointStore, checkpointStore, workerParameters.id)
             throw cancelled
         } catch (_: Exception) {
             segmentCheckpointStore.clear(workerParameters.id)
@@ -608,16 +631,16 @@ class NativeCollectionWorker(context: Context, private val workerParameters: and
             }
         } catch (cancelled: CancellationException) {
             // Preserve resume state for system stops. Explicit user cancellation is tombstoned in the segment store.
-            if (segmentCheckpointStore.isExplicitlyCancelled(workerParameters.id)) {
-                segmentCheckpointStore.clear(workerParameters.id)
-                runCatching { checkpointStore.clear(workerParameters.id) }
-            }
+            clearExplicitCancellationCheckpoints(segmentCheckpointStore, checkpointStore, workerParameters.id)
             throw cancelled
         } catch (_: Exception) {
             // Unexpected terminal failures do not retry, so discard their segment cache.
             segmentCheckpointStore.clear(workerParameters.id)
             runCatching { checkpointStore.clear(workerParameters.id) }
             return Result.failure(workDataOf(NativeCollectionJobs.OUTPUT_FAILURE to NativeCollectionFailure.UNKNOWN.name))
+        }
+        if (clearExplicitCancellationCheckpoints(segmentCheckpointStore, checkpointStore, workerParameters.id)) {
+            return Result.failure(workDataOf(NativeCollectionJobs.OUTPUT_FAILURE to NativeCollectionFailure.CANCELLED.name))
         }
         val retryable = shouldRetryNativeCollection(result.failure, runAttemptCount)
         val output = Data.Builder()
@@ -639,7 +662,7 @@ class NativeCollectionWorker(context: Context, private val workerParameters: and
             Result.success(output)
         } else if (retryable) Result.retry() else {
             segmentCheckpointStore.clear(workerParameters.id)
-            runCatching { checkpointStore.clear(workerParameters.id) }
+            clearNativeCheckpointOnExplicitCancel(checkpointStore, workerParameters.id)
             Result.failure(output)
         }
     }

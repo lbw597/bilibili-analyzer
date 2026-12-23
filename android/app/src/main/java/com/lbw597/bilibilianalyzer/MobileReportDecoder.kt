@@ -191,7 +191,10 @@ object MobileReportDecoder {
         for ((index, bucket) in buckets.withIndex()) {
             val expectedStart = try { Math.multiplyExact(index.toLong(), width) } catch (_: ArithmeticException) { fail("Timeline start overflows at $path") }
             if (bucket.startSecond != expectedStart) fail("Timeline starts must be contiguous range starts at $path")
-            val classTotal = safeSum(bucket.positive, bucket.neutral, bucket.negative, "$path timeline class counts")
+            val classTotal = safeSum(
+                listOf(bucket.positive, bucket.neutral, bucket.negative),
+                "$path timeline class counts",
+            )
             if (classTotal != bucket.count) fail("Timeline class counts differ from bucket count at $path")
             timelineTotal = safeSum(timelineTotal, bucket.count, "$path timeline total")
         }
