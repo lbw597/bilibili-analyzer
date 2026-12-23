@@ -2,6 +2,8 @@ package com.lbw597.bilibilianalyzer
 
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -10,6 +12,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -18,9 +21,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Divider
@@ -28,6 +33,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -37,6 +43,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -44,8 +51,14 @@ import androidx.compose.ui.unit.dp
 import com.lbw597.bilibilianalyzer.data.remote.BilibiliApi
 import com.lbw597.bilibilianalyzer.data.remote.BilibiliApiException
 import com.lbw597.bilibilianalyzer.data.remote.BilibiliLoginStatus
+import com.lbw597.bilibilianalyzer.data.remote.BilibiliQrLoginException
+import com.lbw597.bilibilianalyzer.data.remote.BilibiliQrLogin
+import com.lbw597.bilibilianalyzer.data.remote.BilibiliQrPollResult
 import com.lbw597.bilibilianalyzer.data.remote.WeeklySeries
 import com.lbw597.bilibilianalyzer.data.remote.WeeklyVideo
+import com.lbw597.bilibilianalyzer.data.analytics.ReportHistorySummary
+import com.lbw597.bilibilianalyzer.data.analytics.ReportHistorySummarizer
+import com.lbw597.bilibilianalyzer.data.analytics.toHistorySnapshot
 import com.lbw597.bilibilianalyzer.data.security.SessionCredentialStore
 import com.lbw597.bilibilianalyzer.data.security.SessdataNormalizer
 import com.lbw597.bilibilianalyzer.data.store.MobileReportStore
@@ -56,11 +69,16 @@ import androidx.lifecycle.Observer
 import androidx.work.WorkInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
+import java.time.Instant
+import java.time.OffsetDateTime
 import kotlin.coroutines.coroutineContext
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
 
 private enum class NativeCollectionMode(val wireName: String) { TIME("time"), MAXIMIZED("maximized"), FULL("full") }
 
@@ -69,6 +87,33 @@ private fun createBilibiliApi(session: String): BilibiliApi = BilibiliApi(
 )
 
 private val nativeBvidPattern = Regex("^BV[A-Za-z0-9]{1,32}$")
+
+private const val MAX_HISTORY_SUMMARY_REPORTS = 20
+private const val QR_POLL_INTERVAL_MILLIS = 2_000L
+private const val QR_MAX_POLL_COUNT = 300
+
+private fun createQrBitmap(contents: String): Bitmap {
+    val matrix = QRCodeWriter().encode(contents, BarcodeFormat.QR_CODE, 640, 640)
+    val pixels = IntArray(matrix.width * matrix.height)
+    for (y in 0 until matrix.height) {
+        for (x in 0 until matrix.width) {
+            pixels[y * matrix.width + x] = if (matrix[x, y]) Color.BLACK else Color.WHITE
+        }
+    }
+    return Bitmap.createBitmap(pixels, matrix.width, matrix.height, Bitmap.Config.ARGB_8888)
+}
+
+private fun latestHistoryRows(history: List<StoredMobileReport>): List<StoredMobileReport> =
+    history.sortedByDescending {
+        runCatching { OffsetDateTime.parse(it.exportedAt).toInstant() }.getOrDefault(Instant.MIN)
+    }.take(MAX_HISTORY_SUMMARY_REPORTS)
+
+private fun latestHistoryEntry(
+    history: List<StoredMobileReport>,
+    predicate: (StoredMobileReport) -> Boolean,
+): StoredMobileReport? = history.asSequence().filter(predicate).maxByOrNull {
+    runCatching { OffsetDateTime.parse(it.exportedAt).toInstant() }.getOrDefault(Instant.MIN)
+}
 
 class NativeActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -88,6 +133,7 @@ fun NativeDashboard(activity: ComponentActivity) {
     val scope = rememberCoroutineScope()
     val credentials = remember { SessionCredentialStore(context.filesDir.resolve("secure")) }
     val reports = remember { MobileReportStore(context.filesDir.resolve("mobile-reports")) }
+    val qrLogin = remember { BilibiliQrLogin() }
     var currentReport by remember { mutableStateOf<MobileReport?>(null) }
     var selectedAid by remember { mutableStateOf<String?>(null) }
     var session by remember { mutableStateOf("") }
@@ -99,6 +145,11 @@ fun NativeDashboard(activity: ComponentActivity) {
     var selectedSeries by remember { mutableStateOf<WeeklySeries?>(null) }
     var videos by remember { mutableStateOf<List<WeeklyVideo>>(emptyList()) }
     var history by remember { mutableStateOf<List<StoredMobileReport>>(emptyList()) }
+    var historySummaries by remember { mutableStateOf<List<ReportHistorySummary>>(emptyList()) }
+    var qrAttempt by remember { mutableStateOf(0) }
+    var qrChallenge by remember { mutableStateOf<com.lbw597.bilibilianalyzer.data.remote.BilibiliQrChallenge?>(null) }
+    var qrBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var qrStatus by remember { mutableStateOf("") }
     var aidOrBvid by remember { mutableStateOf("") }
     var maxVideos by remember { mutableStateOf("5") }
     var mode by remember { mutableStateOf(NativeCollectionMode.MAXIMIZED) }
@@ -106,6 +157,19 @@ fun NativeDashboard(activity: ComponentActivity) {
     val jobPreferences = remember { context.getSharedPreferences("native_collection", android.content.Context.MODE_PRIVATE) }
     var activeWorkId by remember { mutableStateOf(jobPreferences.getString("active_work_id", null)) }
     val busy = operationBusy || restoring || activeWorkId != null
+
+    suspend fun refreshHistory() {
+        val rows = withContext(Dispatchers.IO) { reports.list() }
+        val summaries = withContext(Dispatchers.IO) {
+            latestHistoryRows(rows).mapNotNull { row ->
+                try { reports.load(row.storageKey).toHistorySnapshot() }
+                catch (error: CancellationException) { throw error }
+                catch (_: Exception) { null }
+            }
+        }
+        history = rows
+        historySummaries = ReportHistorySummarizer.summarizeSnapshots(summaries)
+    }
 
     DisposableEffect(activity, activeWorkId) {
         val parsedId = runCatching { activeWorkId?.let(UUID::fromString) }.getOrNull()
@@ -136,6 +200,9 @@ fun NativeDashboard(activity: ComponentActivity) {
                         try { history = withContext(Dispatchers.IO) { reports.list() } }
                         catch (error: CancellationException) { throw error }
                         catch (error: Exception) { status = "报告历史不可用：" + safeFailure(error) }
+                        try { refreshHistory() }
+                        catch (error: CancellationException) { throw error }
+                        catch (error: Exception) { status = "报告期汇总不可用：" + safeFailure(error) }
                     }
                     val failure = info.outputData.getString(NativeCollectionJobs.OUTPUT_FAILURE)
                     status = when {
@@ -178,6 +245,7 @@ fun NativeDashboard(activity: ComponentActivity) {
                 val stored = withContext(Dispatchers.IO) { reports.save(bytes) }
                 currentReport = withContext(Dispatchers.IO) { reports.load(stored.storageKey) }
                 history = withContext(Dispatchers.IO) { reports.list() }
+                refreshHistory()
                 selectedAid = null
                 status = "报告已导入并保存到本机"
             } catch (error: Throwable) {
@@ -217,7 +285,56 @@ fun NativeDashboard(activity: ComponentActivity) {
             session = restored.first
             history = restored.second
             currentReport = restored.third
+            historySummaries = withContext(Dispatchers.IO) {
+                latestHistoryRows(restored.second).mapNotNull { row ->
+                    try { reports.load(row.storageKey).toHistorySnapshot() }
+                    catch (error: CancellationException) { throw error }
+                    catch (_: Exception) { null }
+                }
+            }.let(ReportHistorySummarizer::summarizeSnapshots)
         } finally { restoring = false }
+    }
+
+    LaunchedEffect(qrAttempt) {
+        if (qrAttempt <= 0) return@LaunchedEffect
+        qrStatus = "正在生成二维码…"
+        qrChallenge = null
+        qrBitmap = null
+        try {
+            val challenge = withContext(Dispatchers.IO) { qrLogin.start() }
+            val bitmap = withContext(Dispatchers.Default) { createQrBitmap(challenge.url) }
+            qrChallenge = challenge
+            qrBitmap = bitmap
+            qrStatus = "请使用哔哩哔哩 App 扫描二维码"
+            var pollCount = 0
+            while (pollCount < QR_MAX_POLL_COUNT) {
+                delay(QR_POLL_INTERVAL_MILLIS)
+                pollCount++
+                when (val result = withContext(Dispatchers.IO) { qrLogin.poll(challenge) }) {
+                    BilibiliQrPollResult.WaitingForScan -> qrStatus = "等待扫码…"
+                    BilibiliQrPollResult.WaitingForConfirmation -> qrStatus = "已扫码，请在 App 中确认"
+                    BilibiliQrPollResult.Expired -> {
+                        qrStatus = "二维码已过期，请重新发起扫码"
+                        break
+                    }
+                    is BilibiliQrPollResult.Success -> {
+                        withContext(Dispatchers.IO) { credentials.save(result.sessdata) }
+                        session = result.sessdata
+                        loginStatus = "扫码登录成功，SESSDATA 已加密保存"
+                        qrStatus = "登录成功"
+                        break
+                    }
+                }
+            }
+            if (pollCount >= QR_MAX_POLL_COUNT) qrStatus = "二维码等待超时，请重新发起扫码"
+        } catch (error: Throwable) {
+            if (error is CancellationException) throw error
+            qrStatus = "扫码登录失败：" + safeFailure(error)
+        } finally {
+            qrChallenge = null
+            qrBitmap = null
+            operationBusy = false
+        }
     }
 
     BackHandler(enabled = selectedAid != null || currentReport != null) {
@@ -256,6 +373,7 @@ fun NativeDashboard(activity: ComponentActivity) {
             maxVideos = maxVideos,
             mode = mode,
             activeWorkId = activeWorkId,
+            historySummaries = historySummaries,
             onSessionChanged = { session = it },
             onSaveSession = {
                 scope.launch {
@@ -280,6 +398,12 @@ fun NativeDashboard(activity: ComponentActivity) {
                     val result = withContext(Dispatchers.IO) { runCatching { createBilibiliApi(session).checkLogin() } }
                     operationBusy = false
                     loginStatus = result.fold({ loginLabel(it) }, { safeFailure(it) })
+                }
+            },
+            onStartQrLogin = {
+                if (!busy) {
+                    operationBusy = true
+                    qrAttempt++
                 }
             },
             onFetchSeries = {
@@ -382,18 +506,75 @@ fun NativeDashboard(activity: ComponentActivity) {
                     finally { operationBusy = false }
                 }
             },
+            onOpenHistorySummary = { summary ->
+                val entry = when {
+                    summary.seriesNumber != null ->
+                        latestHistoryEntry(history) { it.seriesNumber == summary.seriesNumber }
+                    summary.groupKey.startsWith("series-name:") -> {
+                        val seriesName = summary.groupKey.removePrefix("series-name:")
+                        latestHistoryEntry(history) { it.seriesNumber == null && it.seriesName.trim() == seriesName }
+                    }
+                    else -> {
+                        val reportId = summary.groupKey.removePrefix("report:")
+                        latestHistoryEntry(history) { it.reportId == reportId }
+                    }
+                }
+                if (entry != null) {
+                    scope.launch {
+                        operationBusy = true
+                        try {
+                            currentReport = withContext(Dispatchers.IO) { reports.load(entry.storageKey) }
+                            status = "已打开最近报告"
+                        } catch (error: Throwable) {
+                            if (error is CancellationException) throw error
+                            status = "无法打开报告：" + safeFailure(error)
+                        } finally { operationBusy = false }
+                    }
+                }
+            },
             onDeleteHistory = { entry ->
                 scope.launch {
                     operationBusy = true
                     try {
                         withContext(Dispatchers.IO) { reports.delete(entry.storageKey) }
                         history = withContext(Dispatchers.IO) { reports.list() }
+                        refreshHistory()
                         status = "本机报告已删除"
                     } catch (error: Throwable) { status = safeFailure(error) }
                     finally { operationBusy = false }
                 }
             },
             onImport = { importReport.launch(arrayOf("application/json")) },
+        )
+    }
+
+    if (qrAttempt > 0) {
+        AlertDialog(
+            onDismissRequest = { qrAttempt = 0; qrStatus = "" },
+            title = { Text("哔哩哔哩扫码登录") },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    qrBitmap?.let { bitmap ->
+                        Image(
+                            bitmap = bitmap.asImageBitmap(),
+                            contentDescription = "哔哩哔哩扫码登录二维码",
+                            modifier = Modifier.size(240.dp),
+                        )
+                    } ?: CircularProgressIndicator()
+                    Text(qrStatus.ifBlank { "正在准备二维码" })
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { qrAttempt = 0; qrStatus = "" }) { Text("关闭") }
+            },
+            dismissButton = {
+                if (qrChallenge == null && qrBitmap == null && qrStatus.isNotBlank()) {
+                    TextButton(onClick = { qrAttempt++ }) { Text("重新生成") }
+                }
+            },
         )
     }
 }
@@ -408,6 +589,7 @@ private fun NativeHome(
     selectedSeries: WeeklySeries?,
     videos: List<WeeklyVideo>,
     history: List<StoredMobileReport>,
+    historySummaries: List<ReportHistorySummary>,
     aidOrBvid: String,
     maxVideos: String,
     mode: NativeCollectionMode,
@@ -416,6 +598,7 @@ private fun NativeHome(
     onSaveSession: () -> Unit,
     onClearSession: () -> Unit,
     onCheckLogin: () -> Unit,
+    onStartQrLogin: () -> Unit,
     onFetchSeries: () -> Unit,
     onSelectSeries: (WeeklySeries) -> Unit,
     onAidOrBvidChanged: (String) -> Unit,
@@ -425,6 +608,7 @@ private fun NativeHome(
     onCollect: () -> Unit,
     onCancelCollection: () -> Unit,
     onOpenHistory: (StoredMobileReport) -> Unit,
+    onOpenHistorySummary: (ReportHistorySummary) -> Unit,
     onDeleteHistory: (StoredMobileReport) -> Unit,
     onImport: () -> Unit,
 ) {
@@ -445,6 +629,7 @@ private fun NativeHome(
                 Button(onClick = onSaveSession, enabled = !busy) { Text("加密保存") }
                 Button(onClick = onClearSession, enabled = !busy) { Text("退出") }
                 Button(onClick = onCheckLogin, enabled = !busy) { Text("检查登录") }
+                Button(onClick = onStartQrLogin, enabled = !busy) { Text("扫码登录") }
             }
             Text(loginStatus)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -511,6 +696,29 @@ private fun NativeHome(
                         Text("视频 " + entry.summary.videos + " · 评论 " + entry.summary.comments + " · " + entry.collectorStatus,
                             modifier = Modifier.clickable { onOpenHistory(entry) })
                         Button(onClick = { onDeleteHistory(entry) }, enabled = !busy) { Text("删除报告") }
+                    }
+                }
+            }
+        }
+        if (historySummaries.isNotEmpty()) {
+            item { Divider(); Text("按期汇总（最近 20 份报告）", style = MaterialTheme.typography.titleMedium) }
+            items(historySummaries, key = { it.groupKey }) { summary ->
+                Card(Modifier.fillMaxWidth().clickable { onOpenHistorySummary(summary) }) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text(summary.seriesName.ifBlank { summary.groupKey }, fontWeight = FontWeight.SemiBold)
+                        Text("报告 " + summary.reportCount + " · 视频 " + summary.totalVideos +
+                            " · 评论 " + summary.totalComments + " · 弹幕 " + summary.totalDanmaku)
+                        Text("情感 正 " + summary.positive + " · 中 " + summary.neutral + " · 负 " + summary.negative)
+                        val completion = if (summary.completedVideos != null && summary.plannedVideos != null) {
+                            summary.completedVideos.toString() + "/" + summary.plannedVideos
+                        } else "未知"
+                        val label = when (summary.collectorStatus) {
+                            "complete" -> "完成"
+                            "partial" -> "部分"
+                            else -> "未知"
+                        }
+                        Text("状态 " + label + " · 任务 " + completion + " · 最新 " + summary.latestExportedAt)
+                        Text("点击打开最近报告", style = MaterialTheme.typography.labelMedium)
                     }
                 }
             }
@@ -594,6 +802,7 @@ private fun openVideo(context: android.content.Context, url: String) {
 
 private fun safeFailure(error: Throwable): String = when (error) {
     is BilibiliApiException -> error.kind.name
+    is BilibiliQrLoginException -> error.kind.name
     else -> error::class.simpleName ?: "操作失败"
 }
 

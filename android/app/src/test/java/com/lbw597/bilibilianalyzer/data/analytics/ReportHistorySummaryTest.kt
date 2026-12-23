@@ -21,6 +21,21 @@ class ReportHistorySummaryTest {
     }
 
     @Test
+    fun compactSnapshotsPreserveTheSameAggregateAsFullReports() {
+        val reports = listOf(
+            report("snapshot-a", 22, "2026-01-10T00:00:00Z", comments = 4, danmaku = 5,
+                positive = 2, neutral = 1, negative = 1, completed = 1, planned = 2, status = "partial"),
+            report("snapshot-b", 22, "2026-01-11T00:00:00Z", comments = 3, danmaku = 8,
+                positive = 1, neutral = 1, negative = 1, completed = 2, planned = 2, status = "complete"),
+        )
+
+        assertEquals(
+            ReportHistorySummarizer.summarize(reports),
+            ReportHistorySummarizer.summarizeSnapshots(reports.map(MobileReport::toHistorySnapshot)),
+        )
+    }
+
+    @Test
     fun duplicateReportIdsAreCountedOnceAndNewestDuplicateWins() {
         val old = report("same", 4, "2026-01-01T00:00:00Z", comments = 1, danmaku = 2)
         val newest = report("same", 4, "2026-01-02T00:00:00Z", comments = 9, danmaku = 8)

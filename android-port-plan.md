@@ -2,7 +2,7 @@
 
 Android 维护线使用 Kotlin + Jetpack Compose 原生采集与离线报告。采集协议、分页、protobuf、统计和报告契约迁移到 Kotlin；Python 继续作为桌面端与研究实验环境。移动端首版聚焦 B 站周榜/指定视频、评论/弹幕、断点以外的作业恢复、核心统计和本地报告历史，不移植训练环境与桌面 HTML。
 
-本文基于 2026-12-22 的代码和 GitHub CI 检查。移动端 JSON Schema、完整报告/周报列表合成示例和 export_mobile_report.py 组成共享 v1 契约；Python 采集命令仍需显式运行 exporter。Android M1/M2 核心流程已写入源码：Kotlin/Compose 原生入口、远程 B 站 API、AndroidKeyStore 加密凭证、WorkManager 采集、Kotlin per-video 统计、app-private 报告库、JSON 导入/导出，以及按 Work UUID 隔离的逐视频原子 checkpoint。最近一次 [Android CI](https://github.com/lbw597/bilibili-analyzer/actions/runs/51090944598) 因 Maven Central HTTP 429 在依赖解析阶段失败，未完成 JVM 测试或 APK 构建；本次 workflow 已加入仅针对 429 的三次有界重试。M2 仍未通过构建验收。独立 Python 测试已通过 374 项，但不验证 Android。列表示例仍是独立合成样本；尚无从 weekly_summary.json 生成列表项的实现/API。
+本文基于 2026-12-23 的代码和 GitHub CI 检查。移动端 JSON Schema、完整报告/周报列表合成示例和 export_mobile_report.py 组成共享 v1 契约；Python 采集命令仍需显式运行 exporter。Android M1/M2 核心流程已写入源码：Kotlin/Compose 原生入口、远程 B 站 API、AndroidKeyStore 加密凭证、WorkManager 采集、Kotlin per-video 统计、app-private 报告库、JSON 导入/导出，以及按 Work UUID 隔离的逐视频原子 checkpoint。Android CI [51263061465](https://github.com/lbw597/bilibili-analyzer/actions/runs/51263061465) 已在 2e8a44d 通过 55 个 JVM 测试及 assembleDebug，并上传测试报告和 debug APK；其后聚合/扫码登录/UI修改仍待新一轮 CI。独立 Python 测试已通过 374 项，但不验证 Android。列表示例仍是独立合成样本。
 
 ## 1. 已有代码与可复用边界
 
@@ -26,7 +26,7 @@ Android 维护线使用 Kotlin + Jetpack Compose 原生采集与离线报告。�
 
 当前源码包含原生首页（SESSDATA 输入、清除和登录检查，周榜与指定 aid/BV，评论采集模式）、报告概览与视频详情、本地报告历史、导入/删除/导出。采集任务使用 WorkManager 前台服务通知运行，可观察进度、取消任务并持久化已完成视频的部分报告；报告和凭证保存在 app-private 目录，SESSDATA 由 AndroidKeyStore AES/GCM 加密。导入走 Storage Access Framework，限 8 MiB，执行 v1 解码器和业务不变量校验；JSON 导出回到 SAF。
 
-当前范围不等于桌面功能完整移植：Android 内置 per-video 词典情感和核心计数/弹幕密度、评论摘录与高潮样本；尚无桌面周报的完整关键词/表情/评论时间曲线、梗雷达、观众重合、跨期比较、视频封面/截图、LLM 情感与研究模型、MCP 提示词。当前没有扫码登录，也没有从 weekly_summary.json 生成跨期报告列表的 API。任务恢复粒度为视频；进程在一个视频的评论页或弹幕分段中止时会重新采该视频，不能从具体页/segment 继续。源码集成尚未通过当前 Android CI 编译，不能把功能列表当作已验收构建。
+当前范围不等于桌面功能完整移植：Android 内置 per-video 词典情感和核心计数/弹幕密度、评论摘录与高潮样本；尚无桌面周报的完整关键词/表情/评论时间曲线、梗雷达、观众重合、跨期比较、视频封面/截图、LLM 情感与研究模型、MCP 提示词。源码已增加报告期汇总逻辑和扫码登录 API；尚待 Compose UI 完成和 CI 构建复核。还没有从 weekly_summary.json 生成列表项的服务端/API。任务恢复粒度为视频；进程在一个视频的评论页或弹幕分段中止时会重新采该视频，不能从具体页/segment 继续。当前通过的 Android CI只覆盖2e8a44d，后续改动不能视作已验收。
 
 采集策略未知时应显示“未知”；词典结果与模型弃答/未处理分开；研究模型尚未接入生产报告默认情感路径。视频投稿者名称会保留；评论摘录是用户原文，分享前仍要人工检查个人信息。
 
@@ -120,12 +120,12 @@ M0 导出器已实现初版；下表记录其当前验证状态和后续未实�
 | 阶段 | 预计工作量 | 可交付物 | 验收条件 |
 | --- | --- | --- | --- |
 | M0：导出器 | 已完成；Android 构建待 CI 首验 | 独立 exporter、v1 schema、完整报告/周报列表合成示例、CLI；不改采集核心 | 已验证稳定内容 hash、JSON Schema 边界、情感分类/弃答/未处理分母、空目录和旧格式、采集状态、collection_metadata 回退、缺失时长为 null、8 MiB 上限且超限不覆盖、运行目录输出保护和离线期名处理；Android 导入性能和真机 UI 尚未测量 |
-| M1：契约与离线报告 | 已实现并曾通过首个 Android CI build | v1 decoder/encoder、SAF 导入导出、加密 report history、概览与详情 | 2026-12-22 已有一次 JVM test + assembleDebug 成功；需后续 CI 复核当轮未提交变化 |
-| M2：原生采集闭环 | 源码集成中，CI 待触发 | 每周必看/指定 aid、SESSDATA 加密、WBI、评论 time/maximized/full、弹幕分段、核心情感/统计、WorkManager 后台作业和部分结果报告 | WorkManager 进度/取消/部分结果安全；评论完整性 unknown/partial/complete 不混淆；任务配置不含凭证/评论；Android CI 编译+JVM tests 通过 |
-| M3：恢复与真机可靠性 | 待实施 | 按视频乃至分页/弹幕 segment checkpoint、扫码登录、断网/限流恢复和电量限制策略 | 杀进程/重启后不重复已持久化视频；前后台/飞行模式/412/403稳定；真机 Android 8+测试 |
+| M1：契约与离线报告 | 已实现；2e8a44d 的 Android CI 已通过 | v1 decoder/encoder、SAF 导入导出、加密 report history、概览与详情 | 通过 55 个 JVM tests + assembleDebug；真机测量待做 |
+| M2：原生采集闭环 | 已实现；2e8a44d 的 Android CI 已通过 | 每周必看/指定 aid、SESSDATA 加密、WBI、评论 time/maximized/full、弹幕分段、核心情感/统计、WorkManager 后台作业和部分结果报告 | WorkManager 进度/取消/部分结果安全；评论完整性 unknown/partial/complete 不混淆；任务配置不含凭证/评论；当前已验证 CI commit 的 JVM tests 通过 |
+| M3：恢复与真机可靠性 | 源码续建中 | 按视频乃至分页/弹幕 segment checkpoint、扫码登录、断网/限流恢复和电量限制策略 | 杀进程/重启后不重复已持久化视频；前后台/飞行模式/412/403稳定；真机 Android 8+测试；扫码 UI 和后续 CI 待验证 |
 | M4：完整展示与研究可选路线 | 待规划 | 关键词/表情/时间曲线/跨视频对比；可选离线或服务端模型；正式 APK/Release | Python golden synthetic fixtures一致；模型能力、质量和许可分别决策；无 debug APK 冒充正式版本 |
 
-M0 的结构/业务契约由 Python jsonschema 测试验证，Android Kotlin fixture会被同一 Schema 检查。Android 工程固定 AGP 8.7.3、Kotlin/Compose 2.2.10、Gradle 8.9、JDK 17 和 SDK 35；首个 Android CI 已证明基础 M1 可编译，但当前新集成需再次跑 CI。Windows 本机缺 JDK、Gradle 和 SDK，不能本地跑 Kotlin tests。M1 真机目标为 Android 8.0+、4 GB RAM、200 视频/不超过 8 MiB；导入到列表 3 秒内、滚动无持续卡顿，目前没有真机测量。WorkManager 当前在整份作业失败/取消后保存部分报告，不承诺进程被杀后从评论页/弹幕分段继续。
+M0 的结构/业务契约由 Python jsonschema 测试验证，Android Kotlin fixture 会被同一 Schema 检查。Android 工程固定 AGP 8.7.3、Kotlin/Compose 2.2.10、Gradle 8.9、JDK 17 和 SDK 35；run 51263061465 已证明 2e8a44d 可编译并通过 55 个 JVM tests，尚不能覆盖其后聚合/扫码登录/UI代码。Windows 本机缺 JDK、Gradle 和 SDK，不能本地跑 Kotlin tests。M1 真机目标为 Android 8.0+、4 GB RAM、200 视频/不超过 8 MiB；导入到列表 3 秒内、滚动无持续卡顿，目前没有真机测量。WorkManager 当前在整份作业失败/取消后保存部分报告，不承诺进程被杀后从评论页/弹幕分段继续。
 
 ## 10. 优先风险与决策门槛
 
@@ -140,4 +140,4 @@ M0 的结构/业务契约由 Python jsonschema 测试验证，Android Kotlin fix
 | P2 | 一开始追求手机离线 LLM 拖慢交付 | 先用读取现成报告验证需求；模型需单独证明质量、体积、延迟和热量可接受 |
 | P2 | 过早让服务端作业控制替代现有 CLI | M0/M1 完成后再决定；先 API 只读，job 状态/权限另设计 |
 
-当前已从离线阅读器扩展到原生登录、直接 B 站 API、评论/弹幕采集、核心统计和持久报告作业；这仍不是与桌面所有可选功能等价。扫码登录、逐页 checkpoint、模型/标注研究、截图/MCP 和跨周复杂展示继续列入后续里程碑。没有声称本次改动已在 Android CI 编译成功，需先跑当前集成后的 Android CI。
+当前已从离线阅读器扩展到原生登录、直接 B 站 API、评论/弹幕采集、核心统计、持久报告作业及报告期级聚合；这仍不是与桌面所有可选功能等价。逐页 checkpoint、模型/标注研究、截图/MCP 和更复杂跨周展示继续列入后续里程碑。扫码登录纯 API 已添加，UI/新代码的 CI 验证仍待完成；2e8a44d 的成功不能代替之后提交的构建验证。
