@@ -220,17 +220,17 @@ private fun nativeCollectionFingerprint(request: NativeCollectionRequest, videos
 /** Sequential collection that persists completed videos as a partial report on a later failure. */
 class NativeCollectionRunner(
     private val backend: NativeCollectionBackend,
-    private val sink: NativeCollectionReportSink,
     private val checkpointStore: NativeCollectionCheckpointStore = EmptyNativeCollectionCheckpointStore,
     private val workId: UUID? = null,
+    private val sink: NativeCollectionReportSink,
 ) {
-    /** Keeps the original trailing-sink construction source-compatible for callers without checkpoints. */
+    /** Keeps checkpoint-aware positional construction source-compatible for tests and callers. */
     constructor(
         backend: NativeCollectionBackend,
-        checkpointStore: NativeCollectionCheckpointStore = EmptyNativeCollectionCheckpointStore,
-        workId: UUID? = null,
-        sink: NativeCollectionReportSink,
-    ) : this(backend, sink, checkpointStore, workId)
+        reportSink: NativeCollectionReportSink,
+        store: NativeCollectionCheckpointStore,
+        id: UUID?,
+    ) : this(backend, store, id, reportSink)
 
     suspend fun run(request: NativeCollectionRequest, onProgress: suspend (NativeCollectionProgress) -> Unit = {}): NativeCollectionResult {
         var series: WeeklySeries? = null
