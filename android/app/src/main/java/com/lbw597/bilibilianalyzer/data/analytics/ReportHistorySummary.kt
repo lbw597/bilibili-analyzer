@@ -141,9 +141,7 @@ object ReportHistorySummarizer {
     }
 
     private fun groupKey(report: ReportHistorySnapshot): String =
-        report.seriesNumber?.let { "series:" + it }
-            ?: report.seriesName.trim().takeIf { it.isNotEmpty() }?.let { "series-name:" + it }
-            ?: ("report:" + report.reportId)
+        report.seriesNumber?.let { "series:" + it } ?: ("report:" + report.reportId)
 
     private data class AggregatedGroup(
         val summary: ReportHistorySummary,

@@ -198,14 +198,14 @@ class ReportHistorySummaryTest {
     }
 
     @Test
-    fun reportsWithoutNumberUseSourceSeriesNameBeforeReportIdFallback() {
+    fun reportsWithoutNumberUseReportIdEvenWhenSeriesNameIsPresent() {
         val first = report("named-a", null, "2026-05-03T00:00:00Z", seriesName = " 未编号期 ")
         val second = report("named-b", null, "2026-05-04T00:00:00Z", seriesName = "未编号期")
 
-        val row = summarizeReportHistory(listOf(first, second)).single()
+        val rows = summarizeReportHistory(listOf(first, second))
 
-        assertEquals("series-name:未编号期", row.groupKey)
-        assertEquals(2, row.reportCount)
+        assertEquals(listOf("report:named-b", "report:named-a"), rows.map { it.groupKey })
+        assertEquals(listOf(1, 1), rows.map { it.reportCount })
     }
 
     @Test
