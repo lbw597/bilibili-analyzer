@@ -45,7 +45,25 @@ jobs:
           yes | sdkmanager --licenses
           sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
       - name: Run JVM tests and assemble debug APK
-        run: gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
+        shell: bash
+        run: |
+          set -u
+          log_file="$(mktemp)"
+          trap 'rm -f "$log_file"' EXIT
+          for attempt in 1 2 3; do
+            : > "$log_file"
+            set +e
+            gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug 2>&1 | tee "$log_file"
+            status=${PIPESTATUS[0]}
+            set -e
+            if [ "$status" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ] || ! grep -Eqi '(^|[^0-9])429([^0-9]|$)|too many requests' "$log_file"; then
+              exit "$status"
+            fi
+            sleep $((attempt * 30))
+          done
         working-directory: android
       - name: Upload debug APK
         if: success()

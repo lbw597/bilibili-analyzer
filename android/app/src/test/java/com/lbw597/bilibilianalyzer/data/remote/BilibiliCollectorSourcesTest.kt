@@ -6,6 +6,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.util.ArrayDeque
 import java.util.zip.GZIPOutputStream
 
 class BilibiliCollectorSourcesTest {
@@ -111,17 +112,90 @@ class BilibiliCollectorSourcesTest {
         assertArrayEquals(bytes, BilibiliApi(null, transport).getBytes("/x/v2/dm/web/seg.so", mapOf("oid" to "1")))
     }
 
+    @Test
+    fun retriesTransientSegmentFailuresWithBoundedBackoff() = runBlocking {
+        val protobuf = byteArrayOf(0x0A, 0x09, 0x08, 0x01, 0x10, 0xB0.toByte(), 0x09, 0x3A, 0x02, 0x68, 0x69)
+        val transport = FakeTransport { _, _, _ -> error("unused") }
+        transport.enqueueBinary(
+            BilibiliBinaryHttpResponse(503, byteArrayOf()),
+            BilibiliBinaryHttpResponse(503, byteArrayOf()),
+            BilibiliBinaryHttpResponse(200, protobuf),
+        )
+        val sleeper = RecordingSleeper()
+
+        val result = BilibiliDanmakuSource(BilibiliApi(null, transport), sleeper).fetchSegment(9, 2)
+
+        assertEquals(1, result.size)
+        assertEquals(3, transport.binaryCalls)
+        assertEquals(listOf(1_000L, 2_000L), sleeper.delays)
+    }
+
+    @Test
+    fun doesNotRetryAuthenticationFailure() = runBlocking {
+        val transport = FakeTransport { _, _, _ -> error("unused") }
+        transport.enqueueBinary(BilibiliBinaryHttpResponse(403, byteArrayOf()))
+        val sleeper = RecordingSleeper()
+
+        val error = try {
+            BilibiliDanmakuSource(BilibiliApi(null, transport), sleeper).fetchSegment(9, 2)
+            throw AssertionError("expected authentication failure")
+        } catch (caught: BilibiliApiException) {
+            caught
+        }
+
+        assertEquals(BilibiliFailureKind.AUTHENTICATION, error.kind)
+        assertEquals(1, transport.binaryCalls)
+        assertTrue(sleeper.delays.isEmpty())
+    }
+
+    @Test
+    fun stopsAfterThreeTransientSegmentAttempts() = runBlocking {
+        val transport = FakeTransport { _, _, _ -> error("unused") }
+        transport.enqueueBinary(
+            BilibiliBinaryHttpResponse(503, byteArrayOf()),
+            BilibiliBinaryHttpResponse(503, byteArrayOf()),
+            BilibiliBinaryHttpResponse(503, byteArrayOf()),
+        )
+        val sleeper = RecordingSleeper()
+
+        val error = try {
+            BilibiliDanmakuSource(BilibiliApi(null, transport), sleeper).fetchSegment(9, 2)
+            throw AssertionError("expected retry exhaustion")
+        } catch (caught: BilibiliApiException) {
+            caught
+        }
+
+        assertEquals(BilibiliFailureKind.SERVER, error.kind)
+        assertEquals(3, transport.binaryCalls)
+        assertEquals(listOf(1_000L, 2_000L), sleeper.delays)
+    }
+
     private class FakeTransport(
         private val response: suspend (String, Map<String, String>, String?) -> BilibiliHttpResponse,
     ) : BilibiliApiTransport {
         var binary: BilibiliBinaryHttpResponse? = null
+        private val queuedBinary = ArrayDeque<BilibiliBinaryHttpResponse>()
+        var binaryCalls: Int = 0
+            private set
+
+        fun enqueueBinary(vararg responses: BilibiliBinaryHttpResponse) {
+            responses.forEach(queuedBinary::addLast)
+        }
 
         override suspend fun get(path: String, query: Map<String, String>, cookieHeader: String?): BilibiliHttpResponse =
             response(path, query, cookieHeader)
 
         override suspend fun getBytes(path: String, query: Map<String, String>, cookieHeader: String?): BilibiliBinaryHttpResponse =
-            binary ?: response(path, query, cookieHeader).let {
+            (queuedBinary.pollFirst() ?: binary ?: response(path, query, cookieHeader).let {
                 BilibiliBinaryHttpResponse(it.statusCode, it.body.toByteArray(Charsets.UTF_8))
-            }
+            }).also { binaryCalls++ }
+    }
+
+    private class RecordingSleeper : DanmakuRetrySleeper {
+        val delays = mutableListOf<Long>()
+
+        override suspend fun sleep(millis: Long) {
+            delays += millis
+        }
     }
 }

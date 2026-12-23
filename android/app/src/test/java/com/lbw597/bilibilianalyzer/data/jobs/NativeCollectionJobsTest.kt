@@ -16,6 +16,8 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
+import java.nio.file.Files
+import java.util.UUID
 
 class NativeCollectionJobsTest {
     @Test
@@ -76,6 +78,51 @@ class NativeCollectionJobsTest {
     }
 
     @Test
+    fun rerunWithSameWorkIdSkipsCheckpointedVideosAndClearsAfterCompletion() = runBlocking {
+        val workId = UUID.randomUUID()
+        val checkpoints = InMemoryCheckpointStore()
+        val firstBackend = FakeBackend(failAid = 2)
+        val first = NativeCollectionRunner(firstBackend, { "first-key" }, checkpoints, workId)
+            .run(NativeCollectionRequest(389, 3, NativeCommentStrategy.TIME))
+
+        assertEquals(1, first.completedVideos)
+        assertEquals(listOf(1L, 2L), firstBackend.collected)
+        assertTrue(checkpoints.current != null)
+
+        val secondBackend = FakeBackend()
+        val second = NativeCollectionRunner(secondBackend, { "second-key" }, checkpoints, workId)
+            .run(NativeCollectionRequest(389, 3, NativeCommentStrategy.TIME))
+
+        assertEquals(3, second.completedVideos)
+        assertEquals("complete", second.report.collectorStatus)
+        assertEquals(listOf(2L, 3L), secondBackend.collected)
+        assertNull(checkpoints.current)
+    }
+
+    @Test
+    fun fileCheckpointRoundTripIsFingerprintBoundAndStoresOnlyBoundedReportProjection() = runBlocking {
+        val workId = UUID.randomUUID()
+        val temp = Files.createTempDirectory("native-checkpoint-test").toFile()
+        try {
+            val backend = FakeBackend(failAid = 2)
+            val result = NativeCollectionRunner(backend, { "stored-key" }, EmptyNativeCollectionCheckpointStore, null)
+                .run(NativeCollectionRequest(389, 3, NativeCommentStrategy.TIME))
+            val store = FileNativeCollectionCheckpointStore(temp)
+            val fingerprint = "a".repeat(64)
+            store.save(workId, NativeCollectionCheckpoint(fingerprint, setOf(1L), result.report))
+
+            val loaded = store.load(workId, fingerprint)
+            assertEquals(setOf(1L), loaded?.completedAids)
+            assertEquals(result.report.videos, loaded?.report?.videos)
+            assertNull(store.load(workId, "b".repeat(64)))
+            store.clear(workId)
+            assertNull(store.load(workId, fingerprint))
+        } finally {
+            temp.deleteRecursively()
+        }
+    }
+
+    @Test
     fun progressNeverExposesSecretOrCommentText() = runBlocking {
         val progress = mutableListOf<NativeCollectionProgress>()
         NativeCollectionRunner(FakeBackend()) { "progress-key" }
@@ -88,11 +135,13 @@ class NativeCollectionJobsTest {
     private class FakeBackend(private val failAid: Long? = null, private val cancelAid: Long? = null) : NativeCollectionBackend {
         var seriesCalls = 0
         val directRequests = mutableListOf<Long>()
+        val collected = mutableListOf<Long>()
         override suspend fun latestSeries(): WeeklySeries? { seriesCalls++; return WeeklySeries(389, "合成期", "") }
         override suspend fun seriesInfo(number: Long): WeeklySeries? { seriesCalls++; return WeeklySeries(number, "合成期", "") }
         override suspend fun listVideos(number: Long): List<WeeklyVideo> = listOf(video(1), video(2), video(3))
         override suspend fun videoByAid(aid: Long): WeeklyVideo { directRequests += aid; return video(aid) }
         override suspend fun collectVideo(video: WeeklyVideo, strategy: NativeCommentStrategy, onStage: suspend (String) -> Unit): CollectedVideoAnalysis {
+            collected += video.aid
             if (video.aid == failAid) throw IOException("unexposed transport failure")
             if (video.aid == cancelAid) throw CancellationException("unexposed cancellation")
             onStage("comments")
@@ -102,5 +151,13 @@ class NativeCollectionJobsTest {
 
         private fun video(aid: Long) = WeeklyVideo(aid, "BV1" + aid, aid, "合成视频", "合成UP主", 9,
             100, 0, 0, 0, 0, 0, 0, 120, "", 0)
+    }
+
+    private class InMemoryCheckpointStore : NativeCollectionCheckpointStore {
+        var current: NativeCollectionCheckpoint? = null
+        override fun load(workId: UUID, fingerprint: String): NativeCollectionCheckpoint? =
+            current?.takeIf { it.fingerprint == fingerprint }
+        override fun save(workId: UUID, checkpoint: NativeCollectionCheckpoint) { current = checkpoint }
+        override fun clear(workId: UUID) { current = null }
     }
 }

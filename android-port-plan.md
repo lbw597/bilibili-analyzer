@@ -2,7 +2,7 @@
 
 Android 维护线使用 Kotlin + Jetpack Compose 原生采集与离线报告。采集协议、分页、protobuf、统计和报告契约迁移到 Kotlin；Python 继续作为桌面端与研究实验环境。移动端首版聚焦 B 站周榜/指定视频、评论/弹幕、断点以外的作业恢复、核心统计和本地报告历史，不移植训练环境与桌面 HTML。
 
-本文基于 2026-12-22 的代码检查。移动端 JSON Schema、完整报告/周报列表合成示例和 export_mobile_report.py 组成共享 v1 契约；Python 采集命令仍需显式运行 exporter。Android 已在该契约之上增加 Kotlin/Compose 原生入口、远程 B 站 API、加密凭证、WorkManager 采集、Kotlin 统计、离线报告库和 JSON 导入/导出。代码与测试正在首次集成；本机无 SDK/Gradle，须以 Android CI 验证编译和 JVM 测试。列表示例仍是独立合成样本，尚无从 weekly_summary.json 生成列表项的实现或 API。
+本文基于 2026-12-22 的代码和 GitHub CI 检查。移动端 JSON Schema、完整报告/周报列表合成示例和 export_mobile_report.py 组成共享 v1 契约；Python 采集命令仍需显式运行 exporter。Android M1/M2 核心流程已写入源码：Kotlin/Compose 原生入口、远程 B 站 API、AndroidKeyStore 加密凭证、WorkManager 采集、Kotlin per-video 统计、app-private 报告库、JSON 导入/导出，以及按 Work UUID 隔离的逐视频原子 checkpoint。最近一次 [Android CI](https://github.com/lbw597/bilibili-analyzer/actions/runs/51090944598) 因 Maven Central HTTP 429 在依赖解析阶段失败，未完成 JVM 测试或 APK 构建；本次 workflow 已加入仅针对 429 的三次有界重试。M2 仍未通过构建验收。独立 Python 测试已通过 374 项，但不验证 Android。列表示例仍是独立合成样本；尚无从 weekly_summary.json 生成列表项的实现/API。
 
 ## 1. 已有代码与可复用边界
 
@@ -22,13 +22,13 @@ Android 维护线使用 Kotlin + Jetpack Compose 原生采集与离线报告。�
 
 重要口径：`stats.json.comments.total_replies` 是已保存的预览回复数；周报 `sub_replies` 汇总的是一级评论上的接口 `rcount`，两者不能互换。周报比例一般是 0～1，跨视频排行的正面比例值是 0～100。移动契约优先传计数和带单位字段，避免混用。
 
-## 2. Android 最小功能
+## 2. 当前 Android 功能与边界
 
-首版只有四个页面：本地报告列表、一期概览、视频列表、视频详情。概览显示视频数、采到的评论数/弹幕数、播放量汇总；视频列表支持标题搜索、播放量/评论数/弹幕密度排序；详情显示采集策略、情感计数与来源、最多三条评论摘录及高潮时间。支持删除本地导入和通过系统浏览器/哔哩哔哩 App 打开视频。
+当前源码包含原生首页（SESSDATA 输入、清除和登录检查，周榜与指定 aid/BV，评论采集模式）、报告概览与视频详情、本地报告历史、导入/删除/导出。采集任务使用 WorkManager 前台服务通知运行，可观察进度、取消任务并持久化已完成视频的部分报告；报告和凭证保存在 app-private 目录，SESSDATA 由 AndroidKeyStore AES/GCM 加密。导入走 Storage Access Framework，限 8 MiB，执行 v1 解码器和业务不变量校验；JSON 导出回到 SAF。
 
-必须展示数据来源和限制：采集策略未知就显示“未知”；没有情感结果就显示“暂无结果”；部分结果显示覆盖数和弃答数；本地报告保留导入/生成时间。首版不把中立、弃答、未处理合并为同一类，也不把模型输出写成人工结论。
+当前范围不等于桌面功能完整移植：Android 内置 per-video 词典情感和核心计数/弹幕密度、评论摘录与高潮样本；尚无桌面周报的完整关键词/表情/评论时间曲线、梗雷达、观众重合、跨期比较、视频封面/截图、LLM 情感与研究模型、MCP 提示词。当前没有扫码登录，也没有从 weekly_summary.json 生成跨期报告列表的 API。任务恢复粒度为视频；进程在一个视频的评论页或弹幕分段中止时会重新采该视频，不能从具体页/segment 继续。源码集成尚未通过当前 Android CI 编译，不能把功能列表当作已验收构建。
 
-首版不依赖登录、不自动同步、不采集视频、不执行手机模型推理。缩略图、热梗雷达、观众交集、跨期对比和完整 HTML 浏览可以后续加入，不阻塞读取现有核心指标。
+采集策略未知时应显示“未知”；词典结果与模型弃答/未处理分开；研究模型尚未接入生产报告默认情感路径。视频投稿者名称会保留；评论摘录是用户原文，分享前仍要人工检查个人信息。
 
 ## 3. Compose 与 WebView 的取舍
 

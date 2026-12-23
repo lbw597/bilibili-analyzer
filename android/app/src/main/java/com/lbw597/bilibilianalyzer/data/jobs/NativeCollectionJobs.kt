@@ -19,6 +19,8 @@ import androidx.work.WorkManager
 import androidx.work.workDataOf
 import com.lbw597.bilibilianalyzer.MobileReport
 import com.lbw597.bilibilianalyzer.MobileReportEncoder
+import com.lbw597.bilibilianalyzer.MobileReportDecoder
+import com.lbw597.bilibilianalyzer.ReportSummary
 import com.lbw597.bilibilianalyzer.data.analytics.AnalysisComment
 import com.lbw597.bilibilianalyzer.data.analytics.AnalysisDanmaku
 import com.lbw597.bilibilianalyzer.data.analytics.CollectedVideoAnalysis
@@ -40,7 +42,15 @@ import com.lbw597.bilibilianalyzer.data.security.SessionCredentialStore
 import com.lbw597.bilibilianalyzer.data.store.MobileReportStore
 import kotlinx.coroutines.CancellationException
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.charset.StandardCharsets
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+import java.util.Base64
 import java.util.UUID
 
 enum class NativeCommentStrategy(val code: String) {
@@ -108,12 +118,120 @@ interface NativeCollectionBackend {
 
 fun interface NativeCollectionReportSink { fun save(report: MobileReport): String }
 
+data class NativeCollectionCheckpoint(
+    val fingerprint: String,
+    val completedAids: Set<Long>,
+    val report: MobileReport,
+)
+
+interface NativeCollectionCheckpointStore {
+    fun load(workId: UUID, fingerprint: String): NativeCollectionCheckpoint?
+    fun save(workId: UUID, checkpoint: NativeCollectionCheckpoint)
+    fun clear(workId: UUID)
+}
+
+object EmptyNativeCollectionCheckpointStore : NativeCollectionCheckpointStore {
+    override fun load(workId: UUID, fingerprint: String): NativeCollectionCheckpoint? = null
+    override fun save(workId: UUID, checkpoint: NativeCollectionCheckpoint) = Unit
+    override fun clear(workId: UUID) = Unit
+}
+
+/** App-private, atomic checkpoint store. It keeps only the bounded mobile report projection, never WorkManager Data. */
+class FileNativeCollectionCheckpointStore(private val privateDirectory: File) : NativeCollectionCheckpointStore {
+    private val directory: Path = privateDirectory.toPath().toAbsolutePath().normalize()
+
+    override fun load(workId: UUID, fingerprint: String): NativeCollectionCheckpoint? {
+        val path = pathFor(workId)
+        if (!Files.exists(path)) return null
+        return try {
+            if (Files.size(path) > MAX_CHECKPOINT_BYTES) return null
+            val fields = String(Files.readAllBytes(path), StandardCharsets.UTF_8).split('\n')
+            if (fields.size != 5 || fields[0] != HEADER) return null
+            val storedFingerprint = fields[1]
+            if (storedFingerprint != fingerprint) return null
+            val aids = fields[2].split(',').filter { it.isNotEmpty() }.map { it.toLong() }.toSet()
+            if (aids.any { it <= 0 } || aids.size != fields[2].split(',').filter { it.isNotEmpty() }.size) return null
+            val payload = Base64.getUrlDecoder().decode(fields[3])
+            if (payload.size > MobileReportDecoder.MAX_BYTES) return null
+            val report = MobileReportDecoder.decode(payload)
+            val reportAids = report.videos.mapNotNull { it.aid.toLongOrNull()?.takeIf { aid -> aid > 0 } }.toSet()
+            if (reportAids != aids || reportAids.size != report.videos.size) return null
+            NativeCollectionCheckpoint(storedFingerprint, aids, report)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    override fun save(workId: UUID, checkpoint: NativeCollectionCheckpoint) {
+        require(checkpoint.fingerprint.matches(FINGERPRINT_PATTERN)) { "Invalid checkpoint fingerprint" }
+        require(checkpoint.completedAids.all { it > 0 }) { "Invalid checkpoint aid" }
+        val payload = MobileReportEncoder.encode(checkpoint.report)
+        val aids = checkpoint.completedAids.toList().sorted().joinToString(",")
+        val text = buildString {
+            append(HEADER).append('\n')
+            append(checkpoint.fingerprint).append('\n')
+            append(aids).append('\n')
+            append(Base64.getUrlEncoder().withoutPadding().encodeToString(payload)).append('\n')
+        }
+        Files.createDirectories(directory)
+        val temp = directory.resolve(workId.toString() + ".checkpoint.tmp")
+        val target = pathFor(workId)
+        try {
+            FileOutputStream(temp.toFile()).use { output ->
+                output.write(text.toByteArray(StandardCharsets.UTF_8))
+                output.fd.sync()
+            }
+            try {
+                Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } catch (error: AtomicMoveNotSupportedException) {
+                throw IOException("Checkpoint storage does not support atomic replacement", error)
+            }
+        } catch (error: Exception) {
+            try { Files.deleteIfExists(temp) } catch (_: Exception) { }
+            throw error
+        }
+    }
+
+    override fun clear(workId: UUID) {
+        Files.deleteIfExists(pathFor(workId))
+    }
+
+    private fun pathFor(workId: UUID): Path = directory.resolve(workId.toString() + CHECKPOINT_SUFFIX)
+
+    private companion object {
+        const val HEADER = "bilibili-native-collection-checkpoint-v1"
+        const val CHECKPOINT_SUFFIX = ".checkpoint.tsv"
+        const val MAX_CHECKPOINT_BYTES = 16 * 1024 * 1024L
+        val FINGERPRINT_PATTERN = Regex("^[0-9a-f]{64}$")
+    }
+}
+
+private fun nativeCollectionFingerprint(request: NativeCollectionRequest, videos: List<WeeklyVideo>): String {
+    val canonical = buildString {
+        append(request.seriesNumber ?: "-").append('|')
+        append(request.directAid ?: "-").append('|')
+        append(request.maxVideos).append('|').append(request.strategy.code).append('|')
+        videos.forEach { append(it.aid).append(',') }
+    }
+    return MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray(StandardCharsets.UTF_8))
+        .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
+}
+
 /** Sequential collection that persists completed videos as a partial report on a later failure. */
-class NativeCollectionRunner(private val backend: NativeCollectionBackend, private val sink: NativeCollectionReportSink) {
+class NativeCollectionRunner(
+    private val backend: NativeCollectionBackend,
+    private val sink: NativeCollectionReportSink,
+    private val checkpointStore: NativeCollectionCheckpointStore = EmptyNativeCollectionCheckpointStore,
+    private val workId: UUID? = null,
+) {
     suspend fun run(request: NativeCollectionRequest, onProgress: suspend (NativeCollectionProgress) -> Unit = {}): NativeCollectionResult {
         var series: WeeklySeries? = null
         var videos = emptyList<WeeklyVideo>()
         val completed = mutableListOf<CollectedVideoAnalysis>()
+        val completedAids = linkedSetOf<Long>()
+        var resumedReport: MobileReport? = null
+        var completedCount = 0
+        var fingerprint: String? = null
         var currentIndex = 0
         var failure: NativeCollectionFailure? = null
         var cancellation: CancellationException? = null
@@ -125,12 +243,40 @@ class NativeCollectionRunner(private val backend: NativeCollectionBackend, priva
                 val number = request.seriesNumber ?: series?.number ?: throw InvalidCollectionRequestException("No series available")
                 videos = backend.listVideos(number).take(request.maxVideos)
             }
+            fingerprint = nativeCollectionFingerprint(request, videos)
+            if (workId != null) {
+                val checkpoint = checkpointStore.load(workId, fingerprint!!)
+                val knownAids = checkpoint?.report?.videos?.mapNotNull { it.aid.toLongOrNull()?.takeIf { aid -> aid > 0 } }?.toSet().orEmpty()
+                if (checkpoint != null && knownAids.all { aid -> videos.any { it.aid == aid } }) {
+                    resumedReport = checkpoint.report
+                    completedAids += checkpoint.completedAids
+                    completedCount = completedAids.size
+                }
+            }
             for ((index, video) in videos.withIndex()) {
                 currentIndex = index + 1
+                if (video.aid in completedAids) {
+                    onProgress(NativeCollectionProgress(completedCount, videos.size, currentIndex, "checkpoint"))
+                    continue
+                }
                 try {
-                    onProgress(NativeCollectionProgress(completed.size, videos.size, currentIndex, "video"))
-                    completed += backend.collectVideo(video, request.strategy) { stage ->
-                        onProgress(NativeCollectionProgress(completed.size, videos.size, currentIndex, stage.take(48)))
+                    onProgress(NativeCollectionProgress(completedCount, videos.size, currentIndex, "video"))
+                    val analysis = backend.collectVideo(video, request.strategy) { stage ->
+                        onProgress(NativeCollectionProgress(completedCount, videos.size, currentIndex, stage.take(48)))
+                    }
+                    completed += analysis
+                    completedAids += video.aid
+                    completedCount = completedAids.size
+                    val partial = mergeCollectionReports(
+                        resumedReport,
+                        NativeReportFactory.build(series, completed, completed.size, completed.size),
+                        series,
+                        videos.size,
+                        completedCount,
+                    )
+                    resumedReport = partial
+                    if (workId != null && fingerprint != null) {
+                        checkpointStore.save(workId, NativeCollectionCheckpoint(fingerprint!!, completedAids.toSet(), partial))
                     }
                 } catch (cancelled: CancellationException) {
                     cancellation = cancelled
@@ -148,17 +294,22 @@ class NativeCollectionRunner(private val backend: NativeCollectionBackend, priva
             failure = classify(error)
         }
 
-        val report = try {
-            NativeReportFactory.build(series, completed, videos.size, completed.size)
-        } catch (_: Exception) {
-            NativeReportFactory.build(null, emptyList(), 0, 0)
-        }
+        val report = mergeCollectionReports(
+            resumedReport,
+            if (completed.isEmpty()) null else NativeReportFactory.build(series, completed, completed.size, completed.size),
+            series,
+            videos.size,
+            completedCount,
+        )
         val storageKey = try { sink.save(report) } catch (_: Exception) {
             failure = NativeCollectionFailure.STORAGE
             null
         }
+        if (failure == null && completedCount == videos.size && workId != null) {
+            runCatching { checkpointStore.clear(workId) }
+        }
         cancellation?.let { throw it }
-        return NativeCollectionResult(report, storageKey, completed.size, videos.size, failure)
+        return NativeCollectionResult(report, storageKey, completedCount, videos.size, failure)
     }
 
     private fun classify(error: Throwable): NativeCollectionFailure = when (error) {
@@ -174,6 +325,38 @@ class NativeCollectionRunner(private val backend: NativeCollectionBackend, priva
         is IOException -> NativeCollectionFailure.NETWORK
         else -> NativeCollectionFailure.UNKNOWN
     }
+}
+
+private fun mergeCollectionReports(
+    existing: MobileReport?,
+    incoming: MobileReport?,
+    series: WeeklySeries?,
+    plannedVideos: Int,
+    completedVideos: Int,
+): MobileReport {
+    val source = incoming ?: existing ?: NativeReportFactory.build(series, emptyList(), plannedVideos, 0)
+    val videos = (existing?.videos.orEmpty() + incoming?.videos.orEmpty()).distinctBy { it.aid }
+    val summary = ReportSummary(
+        videos = videos.size.toLong(),
+        comments = videos.sumOf { it.metrics.comments },
+        subReplies = videos.sumOf { it.metrics.subReplies },
+        danmaku = videos.sumOf { it.metrics.danmaku },
+        views = videos.sumOf { it.metrics.views },
+    )
+    val status = when {
+        plannedVideos <= 0 -> "unknown"
+        completedVideos >= plannedVideos -> "complete"
+        else -> "partial"
+    }
+    return source.copy(
+        seriesNumber = series?.number ?: source.seriesNumber,
+        seriesName = series?.name ?: source.seriesName,
+        collectorStatus = status,
+        completedVideos = completedVideos.toLong().takeIf { plannedVideos > 0 },
+        plannedVideos = plannedVideos.toLong().takeIf { plannedVideos > 0 },
+        summary = summary,
+        videos = videos,
+    )
 }
 
 class BilibiliNativeCollectionBackend(
@@ -305,7 +488,7 @@ object NativeCollectionJobs {
     }
 }
 
-class NativeCollectionWorker(context: Context, parameters: androidx.work.WorkerParameters) : CoroutineWorker(context, parameters) {
+class NativeCollectionWorker(context: Context, private val workerParameters: androidx.work.WorkerParameters) : CoroutineWorker(context, workerParameters) {
     override suspend fun doWork(): Result {
         val request = try { NativeCollectionJobs.requestFrom(inputData) } catch (_: RuntimeException) {
             return Result.failure(workDataOf(NativeCollectionJobs.OUTPUT_FAILURE to NativeCollectionFailure.INVALID_REQUEST.name))
@@ -317,9 +500,15 @@ class NativeCollectionWorker(context: Context, parameters: androidx.work.WorkerP
             return Result.failure(workDataOf(NativeCollectionJobs.OUTPUT_FAILURE to NativeCollectionFailure.AUTHENTICATION.name))
         }
         val store = MobileReportStore(File(applicationContext.filesDir, "mobile-reports"))
-        val runner = NativeCollectionRunner(BilibiliNativeCollectionBackend(BilibiliApi(credential))) { report ->
-            store.save(MobileReportEncoder.encode(report)).storageKey
-        }
+        val checkpointStore = FileNativeCollectionCheckpointStore(
+            File(applicationContext.filesDir, "collection-checkpoints"),
+        )
+        val runner = NativeCollectionRunner(
+            backend = BilibiliNativeCollectionBackend(BilibiliApi(credential)),
+            sink = { report -> store.save(MobileReportEncoder.encode(report)).storageKey },
+            checkpointStore = checkpointStore,
+            workId = workerParameters.id,
+        )
         val result = try {
             runner.run(request) { progress ->
                 if (!isStopped) {

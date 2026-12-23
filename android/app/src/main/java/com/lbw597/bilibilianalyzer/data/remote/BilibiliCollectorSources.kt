@@ -20,6 +20,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.longOrNull
+import kotlinx.coroutines.delay
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -30,6 +31,14 @@ data class DanmakuViewMetadata(
     val pageSize: Long,
     val hasSpecial: Boolean,
 )
+
+fun interface DanmakuRetrySleeper {
+    suspend fun sleep(millis: Long)
+}
+
+private object CoroutineDanmakuRetrySleeper : DanmakuRetrySleeper {
+    override suspend fun sleep(millis: Long) { delay(millis) }
+}
 
 /** Adapter for x/v2/reply/main. It maps only the domain page and never logs user text or Cookie. */
 class BilibiliCommentPageSource(
@@ -78,6 +87,7 @@ class BilibiliCommentPageSource(
 /** Adapter for the danmaku view metadata and binary six-minute protobuf segment endpoints. */
 class BilibiliDanmakuSource(
     private val api: BilibiliApi,
+    private val retrySleeper: DanmakuRetrySleeper = CoroutineDanmakuRetrySleeper,
 ) {
     suspend fun fetchView(oid: Long): DanmakuViewMetadata {
         require(oid > 0) { "oid must be positive" }
@@ -101,15 +111,7 @@ class BilibiliDanmakuSource(
     suspend fun fetchSegment(oid: Long, segmentIndex: Int): List<CollectedDanmaku> {
         require(oid > 0) { "oid must be positive" }
         require(segmentIndex > 0) { "segmentIndex must be positive" }
-        val raw = try {
-            api.getBytes(
-                DANMAKU_SEGMENT_PATH,
-                mapOf("oid" to oid.toString(), "type" to "1", "segment_index" to segmentIndex.toString()),
-            )
-        } catch (error: BilibiliApiException) {
-            if (error.httpStatus == 304 || error.httpStatus == 404) return emptyList()
-            throw error
-        }
+        val raw = fetchSegmentBytesWithRetry(oid, segmentIndex)
         if (raw.isEmpty()) return emptyList()
         if (raw.first() == '{'.code.toByte()) {
             val error = BilibiliCollectorJson.parseBinaryError(raw)
@@ -122,6 +124,20 @@ class BilibiliDanmakuSource(
         } catch (_: DanmakuProtoFormatException) {
             throw BilibiliApiException(BilibiliFailureKind.MALFORMED_RESPONSE, "Bilibili danmaku segment is invalid")
         }
+    }
+
+    private suspend fun fetchSegmentBytesWithRetry(oid: Long, segmentIndex: Int): ByteArray {
+        val query = mapOf("oid" to oid.toString(), "type" to "1", "segment_index" to segmentIndex.toString())
+        repeat(MAX_SEGMENT_ATTEMPTS) { attemptIndex ->
+            try {
+                return api.getBytes(DANMAKU_SEGMENT_PATH, query)
+            } catch (error: BilibiliApiException) {
+                if (error.httpStatus == 304 || error.httpStatus == 404) return byteArrayOf()
+                if (!error.isTransientSegmentFailure() || attemptIndex == MAX_SEGMENT_ATTEMPTS - 1) throw error
+                retrySleeper.sleep(RETRY_DELAYS_MILLIS[attemptIndex])
+            }
+        }
+        error("Unreachable segment retry state")
     }
 
     private fun decodeBoundedSegment(raw: ByteArray): ByteArray {
@@ -157,7 +173,14 @@ class BilibiliDanmakuSource(
         const val GZIP_MAGIC_0: Byte = 0x1f
         const val GZIP_MAGIC_1: Byte = -117
         const val MAX_DECOMPRESSED_SEGMENT_BYTES = 8 * 1024 * 1024
+        const val MAX_SEGMENT_ATTEMPTS = 3
+        val RETRY_DELAYS_MILLIS = longArrayOf(1_000, 2_000)
     }
+}
+
+private fun BilibiliApiException.isTransientSegmentFailure(): Boolean = when (kind) {
+    BilibiliFailureKind.NETWORK, BilibiliFailureKind.SERVER, BilibiliFailureKind.RATE_LIMITED -> true
+    else -> httpStatus == 412 || httpStatus == 429 || httpStatus in 500..599
 }
 
 internal object BilibiliCollectorJson {
