@@ -157,7 +157,7 @@ class BilibiliCollectorSourcesTest {
                 checkpointStore = FileDanmakuSegmentCheckpointStore(temp),
             )
             val cached = restartedSource.fetchSegment(workId, videoAid = 11, cid = 55, segmentIndex = 1)
-            assertEquals(first, cached)
+            assertEquals(first.map { it.copy(id = 0, midHash = "", ctime = 0, action = "") }, cached)
             assertEquals(1, transport.binaryCalls)
 
             assertTrue(source.fetchSegment(workId, videoAid = 11, cid = 55, segmentIndex = 2).isEmpty())

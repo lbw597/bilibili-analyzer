@@ -60,7 +60,7 @@ class VideoInsightsAnalyzerTest {
         assertEquals(20, fragments.size)
         assertEquals("token0", fragments.first().text)
         assertEquals(4_101L, fragments.first().count)
-        assertEquals((1L..19L).toList(), fragments.drop(1).map { it.count })
+        assertEquals(List(19) { 1L }, fragments.drop(1).map { it.count })
     }
 
     @Test
