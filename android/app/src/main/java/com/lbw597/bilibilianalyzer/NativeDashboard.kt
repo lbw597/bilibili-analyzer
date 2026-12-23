@@ -587,7 +587,7 @@ fun NativeDashboard(activity: ComponentActivity) {
                 }) { Text("关闭") }
             },
             dismissButton = {
-                if (qrChallenge == null && qrBitmap == null && qrStatus.isNotBlank()) {
+                if (!busy && qrChallenge == null && qrBitmap == null && qrStatus.isNotBlank()) {
                     TextButton(onClick = {
                         operationBusy = true
                         qrAttempt++
