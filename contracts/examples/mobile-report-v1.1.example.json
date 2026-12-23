@@ -1,0 +1,137 @@
+{
+  "schema_version": "1.1",
+  "kind": "bilibili-analyzer.mobile-report",
+  "report_id": "synthetic-report-101-v1",
+  "exported_at": "2026-12-21T10:00:00+08:00",
+  "source": {
+    "run_id": "synthetic-run-101",
+    "series": {
+      "number": 101,
+      "name": "合成示例期"
+    },
+    "generated_at_raw": "2026-12-21 10:00",
+    "timezone": null,
+    "collector_status": "complete",
+    "completed_videos": 1,
+    "planned_videos": 1
+  },
+  "summary": {
+    "videos": 1,
+    "comments": 4,
+    "sub_replies": 2,
+    "danmaku": 12,
+    "views": 1234
+  },
+  "videos": [
+    {
+      "aid": "1001",
+      "bvid": null,
+      "title": "合成视频：移动报告数据契约示例",
+      "owner_name": "合成作者",
+      "bilibili_url": null,
+      "duration_seconds": 120,
+      "collection": {
+        "strategy": "time",
+        "completeness": "partial",
+        "reported_total": 100
+      },
+      "metrics": {
+        "views": 1234,
+        "comments": 4,
+        "sub_replies": 2,
+        "danmaku": 12,
+        "danmaku_density_per_minute": 6
+      },
+      "sentiment": {
+        "method": "dictionary",
+        "model_id": null,
+        "model_revision": null,
+        "context": "comment_only",
+        "counts": {
+          "positive": 1,
+          "neutral": 2,
+          "negative": 1
+        },
+        "classified_comments": 4,
+        "abstained_comments": 0,
+        "unprocessed_comments": 0,
+        "total_comments": 4,
+        "coverage_ratio": 1
+      },
+      "top_comments": [
+        {
+          "text": "这是一条合成示例评论。",
+          "likes": 3,
+          "replies": 2
+        }
+      ],
+      "peaks": [
+        {
+          "second": 30,
+          "density_per_6_seconds": 6,
+          "samples": [
+            "合成弹幕"
+          ],
+          "bilibili_url": null
+        }
+      ],
+      "insights": {
+        "frequent_fragments": [
+          {
+            "count": 2,
+            "text": "合成"
+          }
+        ],
+        "emotes": [
+          {
+            "count": 3,
+            "text": "[doge]"
+          }
+        ],
+        "danmaku_timeline": {
+          "buckets": [
+            {
+              "neutral": 5,
+              "negative": 2,
+              "start_second": 0,
+              "positive": 5,
+              "count": 12
+            }
+          ],
+          "bucket_width_seconds": 30
+        },
+        "comment_hours": {
+          "known_timestamp_comments": 4,
+          "hours": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            4,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "timezone": "Asia/Shanghai",
+          "missing_timestamp_comments": 0
+        }
+      }
+    }
+  ]
+}

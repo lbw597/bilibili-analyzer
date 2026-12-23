@@ -6,11 +6,14 @@ import com.lbw597.bilibilianalyzer.data.analytics.VideoAnalyzer
 import com.lbw597.bilibilianalyzer.data.collector.CommentCollectionResult
 import com.lbw597.bilibilianalyzer.data.collector.CommentCollectionStrategy
 import com.lbw597.bilibilianalyzer.data.collector.CollectionCompleteness
+import com.lbw597.bilibilianalyzer.data.collector.CollectedDanmaku
+import com.lbw597.bilibilianalyzer.data.collector.DanmakuSegmentCheckpointStore
 import com.lbw597.bilibilianalyzer.data.remote.WeeklySeries
 import com.lbw597.bilibilianalyzer.data.remote.WeeklyVideo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -100,6 +103,19 @@ class NativeCollectionJobsTest {
     }
 
     @Test
+    fun originalCheckpointAwarePositionalRunnerConstructorRemainsAvailable() = runBlocking {
+        val result = NativeCollectionRunner(
+            FakeBackend(),
+            EmptyNativeCollectionCheckpointStore,
+            null,
+            NativeCollectionReportSink { "compat-key" },
+        ).run(NativeCollectionRequest(null, 1, NativeCommentStrategy.TIME, directAid = 8))
+
+        assertEquals("compat-key", result.reportStorageKey)
+        assertNull(result.failure)
+    }
+
+    @Test
     fun fileCheckpointRoundTripIsFingerprintBoundAndStoresOnlyBoundedReportProjection() = runBlocking {
         val workId = UUID.randomUUID()
         val temp = Files.createTempDirectory("native-checkpoint-test").toFile()
@@ -159,6 +175,72 @@ class NativeCollectionJobsTest {
     }
 
     @Test
+    fun segmentCheckpointIsClearedOnlyAfterCompleteSuccessfulWorkerResult() {
+        val workId = UUID.randomUUID()
+        val store = RecordingSegmentCheckpointStore()
+
+        assertFalse(clearDanmakuSegmentCheckpointOnSuccess(
+            store, workId, NativeCollectionFailure.NETWORK, completedVideos = 2, plannedVideos = 2,
+        ))
+        assertFalse(clearDanmakuSegmentCheckpointOnSuccess(
+            store, workId, NativeCollectionFailure.CANCELLED, completedVideos = 1, plannedVideos = 2,
+        ))
+        assertFalse(clearDanmakuSegmentCheckpointOnSuccess(
+            store, workId, NativeCollectionFailure.STORAGE, completedVideos = 2, plannedVideos = 2,
+        ))
+        assertFalse(clearDanmakuSegmentCheckpointOnSuccess(
+            store, workId, failure = null, completedVideos = 1, plannedVideos = 2,
+        ))
+        assertTrue(clearDanmakuSegmentCheckpointOnSuccess(
+            store, workId, failure = null, completedVideos = 2, plannedVideos = 2,
+        ))
+        assertEquals(listOf(workId), store.cleared)
+    }
+
+    @Test
+    fun onlyNetworkAndRateLimitFailuresRetryAtMostThreeTotalAttempts() {
+        assertTrue(shouldRetryNativeCollection(NativeCollectionFailure.NETWORK, runAttemptCount = 0))
+        assertTrue(shouldRetryNativeCollection(NativeCollectionFailure.RATE_LIMITED, runAttemptCount = 1))
+        assertFalse(shouldRetryNativeCollection(NativeCollectionFailure.NETWORK, runAttemptCount = 2))
+        assertFalse(shouldRetryNativeCollection(NativeCollectionFailure.AUTHENTICATION, runAttemptCount = 0))
+        assertFalse(shouldRetryNativeCollection(NativeCollectionFailure.COLLECTION_INCOMPLETE, runAttemptCount = 0))
+    }
+
+    @Test
+    fun transientRetryKeepsSegmentReportCheckpointWithoutSavingDuplicatePartialReports() = runBlocking {
+        val workId = UUID.randomUUID()
+        val checkpoints = InMemoryCheckpointStore()
+        val storedReports = mutableListOf<MobileReport>()
+        val firstBackend = FakeBackend(failAid = 2)
+        val first = NativeCollectionRunner(
+            backend = firstBackend,
+            checkpointStore = checkpoints,
+            workId = workId,
+            shouldPersistReport = { failure, _, _ -> !shouldRetryNativeCollection(failure, runAttemptCount = 0) },
+            sink = { report -> storedReports += report; "first-key" },
+        ).run(NativeCollectionRequest(389, 3, NativeCommentStrategy.TIME))
+
+        assertEquals(NativeCollectionFailure.NETWORK, first.failure)
+        assertNull(first.reportStorageKey)
+        assertTrue(checkpoints.current != null)
+        assertTrue(storedReports.isEmpty())
+
+        val secondBackend = FakeBackend()
+        val second = NativeCollectionRunner(
+            backend = secondBackend,
+            checkpointStore = checkpoints,
+            workId = workId,
+            shouldPersistReport = { failure, _, _ -> !shouldRetryNativeCollection(failure, runAttemptCount = 1) },
+            sink = { report -> storedReports += report; "second-key" },
+        ).run(NativeCollectionRequest(389, 3, NativeCommentStrategy.TIME))
+
+        assertNull(second.failure)
+        assertEquals(listOf(2L, 3L), secondBackend.collected)
+        assertEquals(1, storedReports.size)
+        assertEquals("complete", storedReports.single().collectorStatus)
+    }
+
+    @Test
     fun progressNeverExposesSecretOrCommentText() = runBlocking {
         val progress = mutableListOf<NativeCollectionProgress>()
         NativeCollectionRunner(FakeBackend()) { "progress-key" }
@@ -195,5 +277,12 @@ class NativeCollectionJobsTest {
             current?.takeIf { it.fingerprint == fingerprint }
         override fun save(workId: UUID, checkpoint: NativeCollectionCheckpoint) { current = checkpoint }
         override fun clear(workId: UUID) { current = null }
+    }
+
+    private class RecordingSegmentCheckpointStore : DanmakuSegmentCheckpointStore {
+        val cleared = mutableListOf<UUID>()
+        override fun load(workId: UUID, videoAid: Long, cid: Long, segmentIndex: Int): List<CollectedDanmaku>? = null
+        override fun save(workId: UUID, videoAid: Long, cid: Long, segmentIndex: Int, items: List<CollectedDanmaku>) = true
+        override fun clear(workId: UUID) { cleared += workId }
     }
 }

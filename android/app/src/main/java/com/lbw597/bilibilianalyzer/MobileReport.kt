@@ -37,6 +37,38 @@ data class MobileVideo(
     val sentiment: SentimentSummary,
     val topComments: List<CommentQuote>,
     val peaks: List<DanmakuPeak>,
+    val insights: VideoInsights? = null,
+)
+
+/** Optional native-only analytics. A null value means the older report did not collect them. */
+data class VideoInsights(
+    val frequentFragments: List<CountedText>,
+    val emotes: List<CountedText>,
+    val danmakuTimeline: DanmakuTimeline,
+    val commentHours: CommentHourDistribution,
+)
+
+data class CountedText(val text: String, val count: Long)
+
+data class DanmakuTimeline(
+    val bucketWidthSeconds: Long,
+    val buckets: List<DanmakuTimeBucket>,
+)
+
+/** startSecond labels the beginning of a time range, never an inferred event second. */
+data class DanmakuTimeBucket(
+    val startSecond: Long,
+    val count: Long,
+    val positive: Long,
+    val neutral: Long,
+    val negative: Long,
+)
+
+data class CommentHourDistribution(
+    val timezone: String,
+    val hours: List<Long>,
+    val knownTimestampComments: Long,
+    val missingTimestampComments: Long,
 )
 
 data class VideoMetrics(

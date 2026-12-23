@@ -8,6 +8,7 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.LiveData
 import androidx.work.Constraints
+import androidx.work.BackoffPolicy
 import androidx.work.CoroutineWorker
 import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
@@ -29,6 +30,9 @@ import com.lbw597.bilibilianalyzer.data.analytics.VideoAnalyzer
 import com.lbw597.bilibilianalyzer.data.collector.AdaptiveRateLimiter
 import com.lbw597.bilibilianalyzer.data.collector.CommentCollectionIncompleteException
 import com.lbw597.bilibilianalyzer.data.collector.CommentPager
+import com.lbw597.bilibilianalyzer.data.collector.DanmakuSegmentCheckpointStore
+import com.lbw597.bilibilianalyzer.data.collector.EmptyDanmakuSegmentCheckpointStore
+import com.lbw597.bilibilianalyzer.data.collector.FileDanmakuSegmentCheckpointStore
 import com.lbw597.bilibilianalyzer.data.collector.danmakuSegmentCount
 import com.lbw597.bilibilianalyzer.data.remote.BilibiliApi
 import com.lbw597.bilibilianalyzer.data.remote.BilibiliApiException
@@ -52,6 +56,7 @@ import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 
 enum class NativeCommentStrategy(val code: String) {
     TIME("time"), MAXIMIZED("maximized"), FULL("full");
@@ -222,6 +227,7 @@ class NativeCollectionRunner(
     private val backend: NativeCollectionBackend,
     private val checkpointStore: NativeCollectionCheckpointStore = EmptyNativeCollectionCheckpointStore,
     private val workId: UUID? = null,
+    private val shouldPersistReport: (NativeCollectionFailure?, Int, Int) -> Boolean = { _, _, _ -> true },
     private val sink: NativeCollectionReportSink,
 ) {
     /** Keeps checkpoint-aware positional construction source-compatible for tests and callers. */
@@ -230,7 +236,15 @@ class NativeCollectionRunner(
         reportSink: NativeCollectionReportSink,
         store: NativeCollectionCheckpointStore,
         id: UUID?,
-    ) : this(backend, store, id, reportSink)
+    ) : this(backend, store, id, sink = reportSink)
+
+    /** Preserves the original checkpoint-aware public positional constructor. */
+    constructor(
+        backend: NativeCollectionBackend,
+        checkpointStore: NativeCollectionCheckpointStore,
+        workId: UUID?,
+        reportSink: NativeCollectionReportSink,
+    ) : this(backend, checkpointStore, workId, sink = reportSink)
 
     suspend fun run(request: NativeCollectionRequest, onProgress: suspend (NativeCollectionProgress) -> Unit = {}): NativeCollectionResult {
         var series: WeeklySeries? = null
@@ -309,7 +323,9 @@ class NativeCollectionRunner(
             videos.size,
             completedCount,
         )
-        val storageKey = try { sink.save(report) } catch (_: Exception) {
+        val storageKey = if (!shouldPersistReport(failure, completedCount, videos.size)) {
+            null
+        } else try { sink.save(report) } catch (_: Exception) {
             failure = NativeCollectionFailure.STORAGE
             null
         }
@@ -371,9 +387,11 @@ class BilibiliNativeCollectionBackend(
     private val api: BilibiliApi,
     private val commentsLimiter: AdaptiveRateLimiter = AdaptiveRateLimiter.comments(),
     private val danmakuLimiter: AdaptiveRateLimiter = AdaptiveRateLimiter.danmaku(),
+    private val danmakuCheckpointStore: DanmakuSegmentCheckpointStore = EmptyDanmakuSegmentCheckpointStore,
+    private val segmentWorkId: UUID? = null,
 ) : NativeCollectionBackend {
     private val commentSource = BilibiliCommentPageSource(api)
-    private val danmakuSource = BilibiliDanmakuSource(api)
+    private val danmakuSource = BilibiliDanmakuSource(api, checkpointStore = danmakuCheckpointStore)
 
     override suspend fun latestSeries() = api.fetchLatestWeeklySeries()
     override suspend fun seriesInfo(number: Long) = api.fetchWeeklySeries().firstOrNull { it.number == number }
@@ -437,11 +455,19 @@ class BilibiliNativeCollectionBackend(
         for (page in pages) {
             val count = danmakuSegmentCount(page.durationSeconds)
             for (index in 1..count) {
-                if (ordinal > 0) danmakuLimiter.waitBeforeNext()
                 ordinal++
                 onStage("danmaku:" + ordinal + "/" + total)
-                val segment = danmakuSource.fetchSegment(page.cid, index)
-                danmakuLimiter.recordSuccess()
+                val restored = segmentWorkId?.let { workId ->
+                    danmakuSource.loadCheckpointedSegment(workId, video.aid, page.cid, index)
+                }
+                val segment = if (restored != null) restored else {
+                    if (ordinal > 1) danmakuLimiter.waitBeforeNext()
+                    val fetched = segmentWorkId?.let { workId ->
+                        danmakuSource.fetchSegment(workId, video.aid, page.cid, index)
+                    } ?: danmakuSource.fetchSegment(page.cid, index)
+                    danmakuLimiter.recordSuccess()
+                    fetched
+                }
                 addAll(segment.map { it.copy(progress = it.progress + offset) })
             }
             offset += page.durationSeconds * 1000L
@@ -460,6 +486,7 @@ object NativeCollectionJobs {
     internal const val PROGRESS_CURRENT = "current_index"
     internal const val PROGRESS_STAGE = "stage_code"
     internal const val PROGRESS_PERCENT = "progress_percent"
+    internal const val MAX_WORKER_ATTEMPTS = 3
     private const val NO_SERIES = Long.MIN_VALUE
 
     fun schedule(context: Context, seriesNumber: Long? = null, maxVideos: Int = 20,
@@ -473,13 +500,19 @@ object NativeCollectionJobs {
                 NativeCollectionRequest.KEY_DIRECT_AID to (input.directAid ?: 0L),
             ))
             .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
             .build()
         WorkManager.getInstance(context.applicationContext)
             .enqueueUniqueWork(UNIQUE_NAME + "-" + work.id.toString(), ExistingWorkPolicy.KEEP, work)
         return work.id
     }
 
-    fun cancel(context: Context, workId: UUID) { WorkManager.getInstance(context.applicationContext).cancelWorkById(workId) }
+    fun cancel(context: Context, workId: UUID) {
+        val appContext = context.applicationContext
+        FileDanmakuSegmentCheckpointStore(File(appContext.filesDir, "danmaku-segment-checkpoints")).cancel(workId)
+        runCatching { FileNativeCollectionCheckpointStore(File(appContext.filesDir, "collection-checkpoints")).clear(workId) }
+        WorkManager.getInstance(appContext).cancelWorkById(workId)
+    }
 
     fun observe(context: Context, workId: UUID): LiveData<WorkInfo?> =
         WorkManager.getInstance(context.applicationContext).getWorkInfoByIdLiveData(workId)
@@ -496,26 +529,69 @@ object NativeCollectionJobs {
     }
 }
 
+internal fun shouldRetryNativeCollection(failure: NativeCollectionFailure?, runAttemptCount: Int): Boolean =
+    failure in setOf(NativeCollectionFailure.NETWORK, NativeCollectionFailure.RATE_LIMITED) &&
+        runAttemptCount < NativeCollectionJobs.MAX_WORKER_ATTEMPTS - 1
+
+/** Clears only after the runner reports a fully persisted successful report. */
+internal fun clearDanmakuSegmentCheckpointOnSuccess(
+    store: DanmakuSegmentCheckpointStore,
+    workId: UUID,
+    failure: NativeCollectionFailure?,
+    completedVideos: Int,
+    plannedVideos: Int,
+): Boolean {
+    if (failure != null || completedVideos != plannedVideos) return false
+    store.clear(workId)
+    return true
+}
+
 class NativeCollectionWorker(context: Context, private val workerParameters: androidx.work.WorkerParameters) : CoroutineWorker(context, workerParameters) {
     override suspend fun doWork(): Result {
-        val request = try { NativeCollectionJobs.requestFrom(inputData) } catch (_: RuntimeException) {
-            return Result.failure(workDataOf(NativeCollectionJobs.OUTPUT_FAILURE to NativeCollectionFailure.INVALID_REQUEST.name))
-        }
-        setForeground(foregroundInfo(NativeCollectionProgress(0, request.maxVideos, 0, "starting")))
-        val credential = try {
-            SessionCredentialStore(File(applicationContext.filesDir, "secure")).load()
-        } catch (_: Exception) {
-            return Result.failure(workDataOf(NativeCollectionJobs.OUTPUT_FAILURE to NativeCollectionFailure.AUTHENTICATION.name))
-        }
-        val store = MobileReportStore(File(applicationContext.filesDir, "mobile-reports"))
+        val segmentCheckpointStore = FileDanmakuSegmentCheckpointStore(
+            File(applicationContext.filesDir, "danmaku-segment-checkpoints"),
+        )
         val checkpointStore = FileNativeCollectionCheckpointStore(
             File(applicationContext.filesDir, "collection-checkpoints"),
         )
+        val request = try { NativeCollectionJobs.requestFrom(inputData) } catch (_: RuntimeException) {
+            segmentCheckpointStore.clear(workerParameters.id)
+            runCatching { checkpointStore.clear(workerParameters.id) }
+            return Result.failure(workDataOf(NativeCollectionJobs.OUTPUT_FAILURE to NativeCollectionFailure.INVALID_REQUEST.name))
+        }
+        try {
+            setForeground(foregroundInfo(NativeCollectionProgress(0, request.maxVideos, 0, "starting")))
+        } catch (cancelled: CancellationException) {
+            if (segmentCheckpointStore.isExplicitlyCancelled(workerParameters.id)) {
+                segmentCheckpointStore.clear(workerParameters.id)
+                runCatching { checkpointStore.clear(workerParameters.id) }
+            }
+            throw cancelled
+        } catch (_: Exception) {
+            segmentCheckpointStore.clear(workerParameters.id)
+            runCatching { checkpointStore.clear(workerParameters.id) }
+            return Result.failure(workDataOf(NativeCollectionJobs.OUTPUT_FAILURE to NativeCollectionFailure.STORAGE.name))
+        }
+        val credential = try {
+            SessionCredentialStore(File(applicationContext.filesDir, "secure")).load()
+        } catch (_: Exception) {
+            segmentCheckpointStore.clear(workerParameters.id)
+            runCatching { checkpointStore.clear(workerParameters.id) }
+            return Result.failure(workDataOf(NativeCollectionJobs.OUTPUT_FAILURE to NativeCollectionFailure.AUTHENTICATION.name))
+        }
+        val store = MobileReportStore(File(applicationContext.filesDir, "mobile-reports"))
         val runner = NativeCollectionRunner(
-            backend = BilibiliNativeCollectionBackend(BilibiliApi(credential)),
+            backend = BilibiliNativeCollectionBackend(
+                api = BilibiliApi(credential),
+                danmakuCheckpointStore = segmentCheckpointStore,
+                segmentWorkId = workerParameters.id,
+            ),
             sink = { report -> store.save(MobileReportEncoder.encode(report)).storageKey },
             checkpointStore = checkpointStore,
             workId = workerParameters.id,
+            shouldPersistReport = { failure, _, _ ->
+                !shouldRetryNativeCollection(failure, runAttemptCount)
+            },
         )
         val result = try {
             runner.run(request) { progress ->
@@ -530,9 +606,20 @@ class NativeCollectionWorker(context: Context, private val workerParameters: and
                     setForeground(foregroundInfo(progress))
                 }
             }
-        } catch (cancelled: CancellationException) { throw cancelled }
-        catch (_: Exception) { return Result.failure(workDataOf(NativeCollectionJobs.OUTPUT_FAILURE to NativeCollectionFailure.UNKNOWN.name)) }
-        val retryable = result.failure in setOf(NativeCollectionFailure.AUTHENTICATION, NativeCollectionFailure.RATE_LIMITED, NativeCollectionFailure.NETWORK)
+        } catch (cancelled: CancellationException) {
+            // Preserve resume state for system stops. Explicit user cancellation is tombstoned in the segment store.
+            if (segmentCheckpointStore.isExplicitlyCancelled(workerParameters.id)) {
+                segmentCheckpointStore.clear(workerParameters.id)
+                runCatching { checkpointStore.clear(workerParameters.id) }
+            }
+            throw cancelled
+        } catch (_: Exception) {
+            // Unexpected terminal failures do not retry, so discard their segment cache.
+            segmentCheckpointStore.clear(workerParameters.id)
+            runCatching { checkpointStore.clear(workerParameters.id) }
+            return Result.failure(workDataOf(NativeCollectionJobs.OUTPUT_FAILURE to NativeCollectionFailure.UNKNOWN.name))
+        }
+        val retryable = shouldRetryNativeCollection(result.failure, runAttemptCount)
         val output = Data.Builder()
             .putInt(NativeCollectionJobs.PROGRESS_COMPLETED, result.completedVideos)
             .putInt(NativeCollectionJobs.PROGRESS_PLANNED, result.plannedVideos)
@@ -541,8 +628,20 @@ class NativeCollectionWorker(context: Context, private val workerParameters: and
                 result.reportStorageKey?.let { putString(NativeCollectionJobs.OUTPUT_REPORT_STORAGE_KEY, it) }
                 result.failure?.let { putString(NativeCollectionJobs.OUTPUT_FAILURE, it.name) }
             }.build()
-        return if (result.failure == null && result.completedVideos == result.plannedVideos) Result.success(output)
-        else Result.failure(output)
+        return if (clearDanmakuSegmentCheckpointOnSuccess(
+                segmentCheckpointStore,
+                workerParameters.id,
+                result.failure,
+                result.completedVideos,
+                result.plannedVideos,
+            )
+        ) {
+            Result.success(output)
+        } else if (retryable) Result.retry() else {
+            segmentCheckpointStore.clear(workerParameters.id)
+            runCatching { checkpointStore.clear(workerParameters.id) }
+            Result.failure(output)
+        }
     }
 
     private fun foregroundInfo(progress: NativeCollectionProgress): ForegroundInfo {

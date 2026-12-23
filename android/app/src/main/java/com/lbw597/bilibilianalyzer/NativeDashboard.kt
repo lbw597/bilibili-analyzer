@@ -57,15 +57,16 @@ import com.lbw597.bilibilianalyzer.data.remote.BilibiliQrPollResult
 import com.lbw597.bilibilianalyzer.data.remote.WeeklySeries
 import com.lbw597.bilibilianalyzer.data.remote.WeeklyVideo
 import com.lbw597.bilibilianalyzer.data.analytics.ReportHistorySummary
-import com.lbw597.bilibilianalyzer.data.analytics.ReportHistorySummarizer
 import com.lbw597.bilibilianalyzer.data.analytics.ReportVideoRankingAnalytics
 import com.lbw597.bilibilianalyzer.data.analytics.RankedVideo
 import com.lbw597.bilibilianalyzer.data.analytics.toHistorySnapshot
 import com.lbw597.bilibilianalyzer.data.security.SessionCredentialStore
 import com.lbw597.bilibilianalyzer.data.security.SessdataNormalizer
 import com.lbw597.bilibilianalyzer.data.store.MobileReportStore
+import com.lbw597.bilibilianalyzer.data.store.ReportHistoryNavigation
 import com.lbw597.bilibilianalyzer.data.store.ReportHistoryQuery
 import com.lbw597.bilibilianalyzer.data.store.ReportHistorySortOrder
+import com.lbw597.bilibilianalyzer.data.store.buildReportHistoryNavigation
 import com.lbw597.bilibilianalyzer.data.store.queryReportHistory
 import com.lbw597.bilibilianalyzer.data.store.StoredMobileReport
 import com.lbw597.bilibilianalyzer.data.jobs.NativeCollectionJobs
@@ -113,13 +114,6 @@ private fun latestHistoryRows(history: List<StoredMobileReport>): List<StoredMob
         runCatching { OffsetDateTime.parse(it.exportedAt).toInstant() }.getOrDefault(Instant.MIN)
     }.take(MAX_HISTORY_SUMMARY_REPORTS)
 
-private fun latestHistoryEntry(
-    history: List<StoredMobileReport>,
-    predicate: (StoredMobileReport) -> Boolean,
-): StoredMobileReport? = history.asSequence().filter(predicate).maxByOrNull {
-    runCatching { OffsetDateTime.parse(it.exportedAt).toInstant() }.getOrDefault(Instant.MIN)
-}
-
 class NativeActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -152,7 +146,7 @@ fun NativeDashboard(activity: ComponentActivity) {
     var history by remember { mutableStateOf<List<StoredMobileReport>>(emptyList()) }
     var historySearch by remember { mutableStateOf("") }
     var historySortOrder by remember { mutableStateOf(ReportHistorySortOrder.NEWEST_FIRST) }
-    var historySummaries by remember { mutableStateOf<List<ReportHistorySummary>>(emptyList()) }
+    var historyNavigation by remember { mutableStateOf(ReportHistoryNavigation()) }
     var qrAttempt by remember { mutableStateOf(0) }
     var qrChallenge by remember { mutableStateOf<com.lbw597.bilibilianalyzer.data.remote.BilibiliQrChallenge?>(null) }
     var qrBitmap by remember { mutableStateOf<Bitmap?>(null) }
@@ -170,15 +164,15 @@ fun NativeDashboard(activity: ComponentActivity) {
 
     suspend fun refreshHistory() {
         val rows = withContext(Dispatchers.IO) { reports.list() }
-        val summaries = withContext(Dispatchers.IO) {
-            latestHistoryRows(rows).mapNotNull { row ->
+        val navigation = withContext(Dispatchers.IO) {
+            buildReportHistoryNavigation(latestHistoryRows(rows)) { row ->
                 try { reports.load(row.storageKey).toHistorySnapshot() }
                 catch (error: CancellationException) { throw error }
                 catch (_: Exception) { null }
             }
         }
         history = rows
-        historySummaries = ReportHistorySummarizer.summarizeSnapshots(summaries)
+        historyNavigation = navigation
     }
 
     DisposableEffect(activity, activeWorkId) {
@@ -295,13 +289,13 @@ fun NativeDashboard(activity: ComponentActivity) {
             session = restored.first
             history = restored.second
             currentReport = restored.third
-            historySummaries = withContext(Dispatchers.IO) {
-                latestHistoryRows(restored.second).mapNotNull { row ->
+            historyNavigation = withContext(Dispatchers.IO) {
+                buildReportHistoryNavigation(latestHistoryRows(restored.second)) { row ->
                     try { reports.load(row.storageKey).toHistorySnapshot() }
                     catch (error: CancellationException) { throw error }
                     catch (_: Exception) { null }
                 }
-            }.let(ReportHistorySummarizer::summarizeSnapshots)
+            }
         } finally { restoring = false }
     }
 
@@ -394,7 +388,7 @@ fun NativeDashboard(activity: ComponentActivity) {
             maxVideos = maxVideos,
             mode = mode,
             activeWorkId = activeWorkId,
-            historySummaries = historySummaries,
+            historySummaries = historyNavigation.summaries,
             onSessionChanged = { session = it },
             onHistorySearchChanged = { historySearch = it.take(96) },
             onToggleHistorySort = {
@@ -534,23 +528,12 @@ fun NativeDashboard(activity: ComponentActivity) {
                 }
             },
             onOpenHistorySummary = { summary ->
-                val entry = when {
-                    summary.seriesNumber != null ->
-                        latestHistoryEntry(history) { it.seriesNumber == summary.seriesNumber }
-                    summary.groupKey.startsWith("series-name:") -> {
-                        val seriesName = summary.groupKey.removePrefix("series-name:")
-                        latestHistoryEntry(history) { it.seriesNumber == null && it.seriesName.trim() == seriesName }
-                    }
-                    else -> {
-                        val reportId = summary.groupKey.removePrefix("report:")
-                        latestHistoryEntry(history) { it.reportId == reportId }
-                    }
-                }
-                if (entry != null) {
+                val storageKey = historyNavigation.storageKeysByGroup[summary.groupKey]
+                if (storageKey != null) {
                     scope.launch {
                         operationBusy = true
                         try {
-                            currentReport = withContext(Dispatchers.IO) { reports.load(entry.storageKey) }
+                            currentReport = withContext(Dispatchers.IO) { reports.load(storageKey) }
                             status = "已打开最近报告"
                         } catch (error: Throwable) {
                             if (error is CancellationException) throw error
@@ -761,6 +744,7 @@ private fun NativeHome(
                 }
             }
         }
+        item { IssueComparisonSection(historySummaries) }
         if (historySummaries.isNotEmpty()) {
             item { Divider(); Text("按期汇总（最近 20 份报告）", style = MaterialTheme.typography.titleMedium) }
             items(historySummaries, key = { it.groupKey }) { summary ->
@@ -880,6 +864,13 @@ private fun VideoDetail(video: MobileVideo, onBack: () -> Unit) {
                 Text("情感（" + video.sentiment.method + "）：正 " + video.sentiment.positive + " · 中 " + video.sentiment.neutral + " · 负 " + video.sentiment.negative)
                 Text("覆盖 " + (video.sentiment.coverage * 100).toInt() + "% · 未处理 " + video.sentiment.unprocessed)
                 video.bilibiliUrl?.let { url -> Button(onClick = { openVideo(context, url) }) { Text("在 Bilibili 打开") } }
+            }
+            item {
+                VideoInsightsSection(
+                    insights = video.insights,
+                    totalDanmaku = video.metrics.danmaku,
+                    totalComments = video.metrics.comments,
+                )
             }
             items(video.topComments) { quote ->
                 Card(Modifier.fillMaxWidth()) {

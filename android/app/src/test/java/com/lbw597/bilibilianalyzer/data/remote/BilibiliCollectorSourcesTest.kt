@@ -1,12 +1,15 @@
 package com.lbw597.bilibilianalyzer.data.remote
 
 import kotlinx.coroutines.runBlocking
+import com.lbw597.bilibilianalyzer.data.collector.FileDanmakuSegmentCheckpointStore
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.util.ArrayDeque
+import java.nio.file.Files
+import java.util.UUID
 import java.util.zip.GZIPOutputStream
 
 class BilibiliCollectorSourcesTest {
@@ -128,6 +131,53 @@ class BilibiliCollectorSourcesTest {
         assertEquals(1, result.size)
         assertEquals(3, transport.binaryCalls)
         assertEquals(listOf(1_000L, 2_000L), sleeper.delays)
+    }
+
+    @Test
+    fun workerSegmentSourceRestoresBeforeNetworkAndCachesOnlySuccessfulResponses() = runBlocking {
+        val protobuf = byteArrayOf(0x0A, 0x09, 0x08, 0x01, 0x10, 0xB0.toByte(), 0x09, 0x3A, 0x02, 0x68, 0x69)
+        val transport = FakeTransport { _, _, _ -> error("unused") }
+        transport.enqueueBinary(
+            BilibiliBinaryHttpResponse(200, protobuf),
+            BilibiliBinaryHttpResponse(404, byteArrayOf()),
+            BilibiliBinaryHttpResponse(200, protobuf),
+            BilibiliBinaryHttpResponse(200, protobuf),
+            BilibiliBinaryHttpResponse(200, byteArrayOf(0)),
+            BilibiliBinaryHttpResponse(200, protobuf),
+        )
+        val temp = Files.createTempDirectory("danmaku-source-resume-test").toFile()
+        try {
+            val store = FileDanmakuSegmentCheckpointStore(temp)
+            val workId = UUID.randomUUID()
+            val source = BilibiliDanmakuSource(BilibiliApi(null, transport), checkpointStore = store)
+
+            val first = source.fetchSegment(workId, videoAid = 11, cid = 55, segmentIndex = 1)
+            val restartedSource = BilibiliDanmakuSource(
+                BilibiliApi(null, transport),
+                checkpointStore = FileDanmakuSegmentCheckpointStore(temp),
+            )
+            val cached = restartedSource.fetchSegment(workId, videoAid = 11, cid = 55, segmentIndex = 1)
+            assertEquals(first, cached)
+            assertEquals(1, transport.binaryCalls)
+
+            assertTrue(source.fetchSegment(workId, videoAid = 11, cid = 55, segmentIndex = 2).isEmpty())
+            assertTrue(source.fetchSegment(workId, videoAid = 11, cid = 55, segmentIndex = 2).isEmpty())
+            assertEquals(3, transport.binaryCalls) // HTTP 404 is unavailable and is not cached.
+
+            source.fetchSegment(UUID.randomUUID(), videoAid = 11, cid = 55, segmentIndex = 1)
+            assertEquals(4, transport.binaryCalls) // Another work UUID is isolated.
+
+            try {
+                source.fetchSegment(workId, videoAid = 11, cid = 55, segmentIndex = 3)
+                throw AssertionError("expected malformed protobuf response")
+            } catch (_: BilibiliApiException) { }
+            assertEquals(5, transport.binaryCalls)
+            source.fetchSegment(workId, videoAid = 11, cid = 55, segmentIndex = 3)
+            source.fetchSegment(workId, videoAid = 11, cid = 55, segmentIndex = 3)
+            assertEquals(6, transport.binaryCalls) // Malformed data was not cached; its valid retry was.
+        } finally {
+            temp.deleteRecursively()
+        }
     }
 
     @Test

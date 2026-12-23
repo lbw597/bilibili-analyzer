@@ -10,6 +10,8 @@ import com.lbw597.bilibilianalyzer.data.collector.CollectorRequestException
 import com.lbw597.bilibilianalyzer.data.collector.CollectorRequestFailure
 import com.lbw597.bilibilianalyzer.data.collector.DanmakuProtoFormatException
 import com.lbw597.bilibilianalyzer.data.collector.DanmakuProtoReader
+import com.lbw597.bilibilianalyzer.data.collector.DanmakuSegmentCheckpointStore
+import com.lbw597.bilibilianalyzer.data.collector.EmptyDanmakuSegmentCheckpointStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -24,6 +26,7 @@ import kotlinx.coroutines.delay
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.util.UUID
 import java.util.zip.GZIPInputStream
 
 data class DanmakuViewMetadata(
@@ -88,6 +91,7 @@ class BilibiliCommentPageSource(
 class BilibiliDanmakuSource(
     private val api: BilibiliApi,
     private val retrySleeper: DanmakuRetrySleeper = CoroutineDanmakuRetrySleeper,
+    private val checkpointStore: DanmakuSegmentCheckpointStore = EmptyDanmakuSegmentCheckpointStore,
 ) {
     suspend fun fetchView(oid: Long): DanmakuViewMetadata {
         require(oid > 0) { "oid must be positive" }
@@ -111,34 +115,65 @@ class BilibiliDanmakuSource(
     suspend fun fetchSegment(oid: Long, segmentIndex: Int): List<CollectedDanmaku> {
         require(oid > 0) { "oid must be positive" }
         require(segmentIndex > 0) { "segmentIndex must be positive" }
-        val raw = fetchSegmentBytesWithRetry(oid, segmentIndex)
-        if (raw.isEmpty()) return emptyList()
+        return fetchParsedSegment(oid, segmentIndex).items
+    }
+
+    /** Worker-aware path: a valid cached result avoids the network request entirely. */
+    suspend fun fetchSegment(
+        workId: UUID,
+        videoAid: Long,
+        cid: Long,
+        segmentIndex: Int,
+    ): List<CollectedDanmaku> {
+        require(videoAid > 0 && cid > 0 && segmentIndex > 0) { "segment identity must be positive" }
+        checkpointStore.load(workId, videoAid, cid, segmentIndex)?.let { return it }
+        val fetched = fetchParsedSegment(cid, segmentIndex)
+        if (fetched.persistable) checkpointStore.save(workId, videoAid, cid, segmentIndex, fetched.items)
+        return fetched.items
+    }
+
+    /** Lets the worker skip rate-limit delay as well as network work for an already restored segment. */
+    fun loadCheckpointedSegment(workId: UUID, videoAid: Long, cid: Long, segmentIndex: Int): List<CollectedDanmaku>? {
+        require(videoAid > 0 && cid > 0 && segmentIndex > 0) { "segment identity must be positive" }
+        return checkpointStore.load(workId, videoAid, cid, segmentIndex)
+    }
+
+    private suspend fun fetchParsedSegment(oid: Long, segmentIndex: Int): ParsedSegment {
+        val response = fetchSegmentBytesWithRetry(oid, segmentIndex)
+        val raw = response.bytes
+        if (raw.isEmpty()) return ParsedSegment(emptyList(), response.persistable)
         if (raw.first() == '{'.code.toByte()) {
             val error = BilibiliCollectorJson.parseBinaryError(raw)
             if (error != null) throw error
-            return emptyList()
+            return ParsedSegment(emptyList(), response.persistable)
         }
         val decoded = decodeBoundedSegment(raw)
-        return try {
+        val items = try {
             DanmakuProtoReader(decoded).parseSegment()
         } catch (_: DanmakuProtoFormatException) {
             throw BilibiliApiException(BilibiliFailureKind.MALFORMED_RESPONSE, "Bilibili danmaku segment is invalid")
         }
+        return ParsedSegment(items, response.persistable)
     }
 
-    private suspend fun fetchSegmentBytesWithRetry(oid: Long, segmentIndex: Int): ByteArray {
+    private suspend fun fetchSegmentBytesWithRetry(oid: Long, segmentIndex: Int): SegmentResponse {
         val query = mapOf("oid" to oid.toString(), "type" to "1", "segment_index" to segmentIndex.toString())
         repeat(MAX_SEGMENT_ATTEMPTS) { attemptIndex ->
             try {
-                return api.getBytes(DANMAKU_SEGMENT_PATH, query)
+                return SegmentResponse(api.getBytes(DANMAKU_SEGMENT_PATH, query), persistable = true)
             } catch (error: BilibiliApiException) {
-                if (error.httpStatus == 304 || error.httpStatus == 404) return byteArrayOf()
+                if (error.httpStatus == 304 || error.httpStatus == 404) {
+                    return SegmentResponse(byteArrayOf(), persistable = false)
+                }
                 if (!error.isTransientSegmentFailure() || attemptIndex == MAX_SEGMENT_ATTEMPTS - 1) throw error
                 retrySleeper.sleep(RETRY_DELAYS_MILLIS[attemptIndex])
             }
         }
         error("Unreachable segment retry state")
     }
+
+    private data class SegmentResponse(val bytes: ByteArray, val persistable: Boolean)
+    private data class ParsedSegment(val items: List<CollectedDanmaku>, val persistable: Boolean)
 
     private fun decodeBoundedSegment(raw: ByteArray): ByteArray {
         if (raw.size < 2 || raw[0] != GZIP_MAGIC_0 || raw[1] != GZIP_MAGIC_1) return raw

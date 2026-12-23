@@ -11,6 +11,7 @@ class MobileReportFormatException(message: String) : IllegalArgumentException(me
 object MobileReportDecoder {
     const val MAX_BYTES = 8 * 1024 * 1024
     const val MAX_VIDEOS = 2000
+    const val MAX_INSIGHT_TIMELINE_BUCKETS = 160
     private const val MAX_SAFE_INTEGER = 9_007_199_254_740_991L
     private val reportIdPattern = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
     private val runIdPattern = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
@@ -31,7 +32,8 @@ object MobileReportDecoder {
             throw MobileReportFormatException("Invalid UTF-8: " + error.message)
         }
         val root = StrictJsonParser(text).parse().asObject("root", ROOT_KEYS)
-        if (root.requiredString("schema_version") != "1.0") fail("Unsupported report version")
+        val version = root.requiredString("schema_version")
+        if (version !in setOf("1.0", "1.1")) fail("Unsupported report version")
         if (root.requiredString("kind") != "bilibili-analyzer.mobile-report") fail("Not a complete report")
         val reportId = root.requiredString("report_id").also {
             if (!reportIdPattern.matches(it)) fail("Invalid report_id")
@@ -65,7 +67,7 @@ object MobileReportDecoder {
         val summary = parseSummary(root.requiredObject("summary", SUMMARY_KEYS))
         val rawVideos = root.requiredArray("videos")
         if (rawVideos.size > MAX_VIDEOS) fail("More than 2000 videos")
-        val videos = rawVideos.mapIndexed { index, raw -> parseVideo(raw, index) }
+        val videos = rawVideos.mapIndexed { index, raw -> parseVideo(raw, index, version) }
         validateTotals(summary, videos)
         return MobileReport(
             reportId = reportId,
@@ -91,9 +93,9 @@ object MobileReportDecoder {
         views = obj.requiredInteger("views"),
     )
 
-    private fun parseVideo(raw: Any?, index: Int): MobileVideo {
+    private fun parseVideo(raw: Any?, index: Int, version: String): MobileVideo {
         val path = "videos[$index]"
-        val video = raw.asObject(path, VIDEO_KEYS)
+        val video = raw.asObject(path, if (version == "1.1") VIDEO_KEYS_V11 else VIDEO_KEYS)
         val aid = video.requiredString("aid").also {
             if (!aidPattern.matches(it)) fail("Invalid aid at $path")
         }
@@ -138,6 +140,7 @@ object MobileReportDecoder {
                 bilibiliUrl = peak.nullableUrl("bilibili_url", path),
             )
         }
+        val insights = if (version == "1.1") parseInsights(video["insights"], metrics.danmaku, metrics.comments, path) else null
         return MobileVideo(
             aid = aid,
             bvid = bvid,
@@ -152,7 +155,75 @@ object MobileReportDecoder {
             sentiment = sentiment,
             topComments = topComments,
             peaks = peaks,
+            insights = insights,
         )
+    }
+
+    private fun parseInsights(raw: Any?, danmaku: Long, comments: Long, path: String): VideoInsights? {
+        if (raw == null) return null
+        val obj = raw.asObject("$path.insights", INSIGHTS_KEYS)
+        fun parseCounts(key: String): List<CountedText> {
+            val array = obj.requiredArray(key)
+            if (array.size > 20) fail("Too many $key at $path")
+            val result = array.mapIndexed { index, value ->
+                val item = value.asObject("$path.insights.$key[$index]", COUNTED_TEXT_KEYS)
+                CountedText(item.requiredString("text", maxCodePoints = 40), item.requiredInteger("count", minimum = 1))
+            }
+            if (result.any { it.text.isEmpty() }) fail("Empty item in $key at $path")
+            if (result.map { it.text }.toSet().size != result.size) fail("Duplicate item in $key at $path")
+            return result
+        }
+        val timelineObj = obj.requiredObject("danmaku_timeline", TIMELINE_KEYS)
+        val width = timelineObj.requiredInteger("bucket_width_seconds", minimum = 1)
+        val rawBuckets = timelineObj.requiredArray("buckets")
+        if (rawBuckets.size > MAX_INSIGHT_TIMELINE_BUCKETS) fail("Too many danmaku timeline buckets at $path")
+        val buckets = rawBuckets.mapIndexed { index, value ->
+            val item = value.asObject("$path.insights.danmaku_timeline.buckets[$index]", TIMELINE_BUCKET_KEYS)
+            DanmakuTimeBucket(
+                startSecond = item.requiredInteger("start_second"),
+                count = item.requiredInteger("count"),
+                positive = item.requiredInteger("positive"),
+                neutral = item.requiredInteger("neutral"),
+                negative = item.requiredInteger("negative"),
+            )
+        }
+        var timelineTotal = 0L
+        for ((index, bucket) in buckets.withIndex()) {
+            val expectedStart = try { Math.multiplyExact(index.toLong(), width) } catch (_: ArithmeticException) { fail("Timeline start overflows at $path") }
+            if (bucket.startSecond != expectedStart) fail("Timeline starts must be contiguous range starts at $path")
+            val classTotal = safeSum(bucket.positive, bucket.neutral, bucket.negative, "$path timeline class counts")
+            if (classTotal != bucket.count) fail("Timeline class counts differ from bucket count at $path")
+            timelineTotal = safeSum(timelineTotal, bucket.count, "$path timeline total")
+        }
+        if (timelineTotal != danmaku) fail("Timeline count differs from danmaku metric at $path")
+        if (danmaku == 0L && buckets.isNotEmpty()) fail("Empty danmaku requires an empty timeline at $path")
+        if (danmaku > 0L && (buckets.isEmpty() || buckets.last().count == 0L)) fail("Timeline must end in a populated bucket at $path")
+
+        val hoursObj = obj.requiredObject("comment_hours", COMMENT_HOURS_KEYS)
+        if (hoursObj.requiredString("timezone") != "Asia/Shanghai") fail("Comment hour timezone must be Asia/Shanghai at $path")
+        val rawHours = hoursObj.requiredArray("hours")
+        if (rawHours.size != 24) fail("Comment hour distribution must contain 24 buckets at $path")
+        val hours = rawHours.mapIndexed { index, rawHour -> (rawHour as? BigDecimal ?: fail("Hour $index must be integer")).let {
+            val exact = try { it.longValueExact() } catch (_: ArithmeticException) { fail("Hour $index must be integer") }
+            if (exact < 0 || exact > MAX_SAFE_INTEGER) fail("Hour $index is out of range")
+            exact
+        } }
+        val known = hoursObj.requiredInteger("known_timestamp_comments")
+        val missing = hoursObj.requiredInteger("missing_timestamp_comments")
+        if (safeSum(hours, "$path comment hours") != known) fail("Comment hour bins differ from known timestamps at $path")
+        if (safeSum(known, missing, "$path comment timestamp counts") != comments) fail("Comment timestamp counts differ from comments metric at $path")
+        return VideoInsights(parseCounts("frequent_fragments"), parseCounts("emotes"), DanmakuTimeline(width, buckets), CommentHourDistribution("Asia/Shanghai", hours, known, missing))
+    }
+
+    private fun safeSum(left: Long, right: Long, field: String): Long {
+        if (left > MAX_SAFE_INTEGER - right) fail("$field exceeds safe integer range")
+        return left + right
+    }
+
+    private fun safeSum(values: List<Long>, field: String): Long {
+        var total = 0L
+        for (value in values) total = safeSum(total, value, field)
+        return total
     }
 
     private fun parseSentiment(obj: Map<String, Any?>, comments: Long, path: String): SentimentSummary {
@@ -236,7 +307,7 @@ object MobileReportDecoder {
     private fun Map<String, Any?>.requiredArray(key: String): List<Any?> =
         get(key) as? List<Any?> ?: fail("$key must be an array")
 
-    private fun Map<String, Any?>.requiredInteger(key: String): Long = get(key).asInteger(key, 0)
+    private fun Map<String, Any?>.requiredInteger(key: String, minimum: Long = 0): Long = get(key).asInteger(key, minimum)
     private fun Map<String, Any?>.nullableInteger(key: String, minimum: Long = 0): Long? =
         if (get(key) == null) null else get(key).asInteger(key, minimum)
 
@@ -269,6 +340,12 @@ object MobileReportDecoder {
     private val SERIES_KEYS = setOf("number", "name")
     private val SUMMARY_KEYS = setOf("videos", "comments", "sub_replies", "danmaku", "views")
     private val VIDEO_KEYS = setOf("aid", "bvid", "title", "owner_name", "bilibili_url", "duration_seconds", "collection", "metrics", "sentiment", "top_comments", "peaks")
+    private val VIDEO_KEYS_V11 = VIDEO_KEYS + "insights"
+    private val INSIGHTS_KEYS = setOf("frequent_fragments", "emotes", "danmaku_timeline", "comment_hours")
+    private val COUNTED_TEXT_KEYS = setOf("text", "count")
+    private val TIMELINE_KEYS = setOf("bucket_width_seconds", "buckets")
+    private val TIMELINE_BUCKET_KEYS = setOf("start_second", "count", "positive", "neutral", "negative")
+    private val COMMENT_HOURS_KEYS = setOf("timezone", "hours", "known_timestamp_comments", "missing_timestamp_comments")
     private val COLLECTION_KEYS = setOf("strategy", "completeness", "reported_total")
     private val METRICS_KEYS = setOf("views", "comments", "sub_replies", "danmaku", "danmaku_density_per_minute")
     private val SENTIMENT_KEYS = setOf("method", "model_id", "model_revision", "context", "counts", "classified_comments", "abstained_comments", "unprocessed_comments", "total_comments", "coverage_ratio")

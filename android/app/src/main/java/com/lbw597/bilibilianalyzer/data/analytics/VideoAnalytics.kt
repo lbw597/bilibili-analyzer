@@ -44,6 +44,7 @@ data class VideoAnalysis(
     val heatmap10Seconds: List<Long>,
     val peaks: List<DanmakuPeak>,
     val sentimentCurve60Seconds: List<SentimentPoint>,
+    val insights: com.lbw597.bilibilianalyzer.VideoInsights? = null,
 )
 
 /** Per-video metrics shared by previews, stored reports, and collection jobs. */
@@ -131,6 +132,7 @@ object VideoAnalyzer {
             heatmap10Seconds = heat,
             peaks = detectPeaks(danmaku),
             sentimentCurve60Seconds = sentimentCurve,
+            insights = VideoInsightsAnalyzer.analyze(comments, danmaku),
         )
     }
 

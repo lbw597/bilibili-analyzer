@@ -71,6 +71,7 @@ object NativeReportFactory {
                 sentiment = analysis.sentiment,
                 topComments = analysis.topComments,
                 peaks = peaks,
+                insights = analysis.insights,
             )
         }
         val summary = ReportSummary(

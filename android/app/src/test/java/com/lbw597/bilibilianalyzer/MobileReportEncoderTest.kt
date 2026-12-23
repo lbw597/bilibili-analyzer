@@ -61,7 +61,7 @@ class MobileReportEncoderTest {
     }
 }
 
-private object MobileReportEncoderTestFixture {
+internal object MobileReportEncoderTestFixture {
     val json = """
         {
           "schema_version":"1.0","kind":"bilibili-analyzer.mobile-report",
