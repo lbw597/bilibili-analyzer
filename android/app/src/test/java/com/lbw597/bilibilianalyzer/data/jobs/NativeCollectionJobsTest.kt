@@ -130,6 +130,35 @@ class NativeCollectionJobsTest {
     }
 
     @Test
+    fun fileCheckpointRejectsCorruptAndOversizedPayloadsWithoutAffectingOtherWorkIds() = runBlocking {
+        val firstWorkId = UUID.randomUUID()
+        val secondWorkId = UUID.randomUUID()
+        val temp = Files.createTempDirectory("native-checkpoint-corruption-test").toFile()
+        try {
+            val result = NativeCollectionRunner(FakeBackend(failAid = 2)) { "stored-key" }
+                .run(NativeCollectionRequest(389, 3, NativeCommentStrategy.TIME))
+            val fingerprint = "c".repeat(64)
+            val checkpoint = NativeCollectionCheckpoint(fingerprint, setOf(1L), result.report)
+            val store = FileNativeCollectionCheckpointStore(temp)
+            store.save(firstWorkId, checkpoint)
+            store.save(secondWorkId, checkpoint)
+
+            val firstPath = temp.toPath().resolve("$firstWorkId.checkpoint.tsv")
+            Files.write(firstPath, "truncated-checkpoint".toByteArray())
+
+            assertNull(store.load(firstWorkId, fingerprint))
+            assertEquals(checkpoint, store.load(secondWorkId, fingerprint))
+
+            Files.write(firstPath, ByteArray(16 * 1024 * 1024 + 1))
+
+            assertNull(store.load(firstWorkId, fingerprint))
+            assertEquals(checkpoint, store.load(secondWorkId, fingerprint))
+        } finally {
+            temp.deleteRecursively()
+        }
+    }
+
+    @Test
     fun progressNeverExposesSecretOrCommentText() = runBlocking {
         val progress = mutableListOf<NativeCollectionProgress>()
         NativeCollectionRunner(FakeBackend()) { "progress-key" }

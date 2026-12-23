@@ -58,10 +58,15 @@ import com.lbw597.bilibilianalyzer.data.remote.WeeklySeries
 import com.lbw597.bilibilianalyzer.data.remote.WeeklyVideo
 import com.lbw597.bilibilianalyzer.data.analytics.ReportHistorySummary
 import com.lbw597.bilibilianalyzer.data.analytics.ReportHistorySummarizer
+import com.lbw597.bilibilianalyzer.data.analytics.ReportVideoRankingAnalytics
+import com.lbw597.bilibilianalyzer.data.analytics.RankedVideo
 import com.lbw597.bilibilianalyzer.data.analytics.toHistorySnapshot
 import com.lbw597.bilibilianalyzer.data.security.SessionCredentialStore
 import com.lbw597.bilibilianalyzer.data.security.SessdataNormalizer
 import com.lbw597.bilibilianalyzer.data.store.MobileReportStore
+import com.lbw597.bilibilianalyzer.data.store.ReportHistoryQuery
+import com.lbw597.bilibilianalyzer.data.store.ReportHistorySortOrder
+import com.lbw597.bilibilianalyzer.data.store.queryReportHistory
 import com.lbw597.bilibilianalyzer.data.store.StoredMobileReport
 import com.lbw597.bilibilianalyzer.data.jobs.NativeCollectionJobs
 import com.lbw597.bilibilianalyzer.data.jobs.NativeCommentStrategy
@@ -145,6 +150,8 @@ fun NativeDashboard(activity: ComponentActivity) {
     var selectedSeries by remember { mutableStateOf<WeeklySeries?>(null) }
     var videos by remember { mutableStateOf<List<WeeklyVideo>>(emptyList()) }
     var history by remember { mutableStateOf<List<StoredMobileReport>>(emptyList()) }
+    var historySearch by remember { mutableStateOf("") }
+    var historySortOrder by remember { mutableStateOf(ReportHistorySortOrder.NEWEST_FIRST) }
     var historySummaries by remember { mutableStateOf<List<ReportHistorySummary>>(emptyList()) }
     var qrAttempt by remember { mutableStateOf(0) }
     var qrChallenge by remember { mutableStateOf<com.lbw597.bilibilianalyzer.data.remote.BilibiliQrChallenge?>(null) }
@@ -157,6 +164,9 @@ fun NativeDashboard(activity: ComponentActivity) {
     val jobPreferences = remember { context.getSharedPreferences("native_collection", android.content.Context.MODE_PRIVATE) }
     var activeWorkId by remember { mutableStateOf(jobPreferences.getString("active_work_id", null)) }
     val busy = operationBusy || restoring || activeWorkId != null
+    val visibleHistory = remember(history, historySearch, historySortOrder) {
+        queryReportHistory(history, ReportHistoryQuery(searchText = historySearch, sortOrder = historySortOrder))
+    }
 
     suspend fun refreshHistory() {
         val rows = withContext(Dispatchers.IO) { reports.list() }
@@ -377,12 +387,21 @@ fun NativeDashboard(activity: ComponentActivity) {
             selectedSeries = selectedSeries,
             videos = videos,
             history = history,
+            visibleHistory = visibleHistory,
+            historySearch = historySearch,
+            historySortOrder = historySortOrder,
             aidOrBvid = aidOrBvid,
             maxVideos = maxVideos,
             mode = mode,
             activeWorkId = activeWorkId,
             historySummaries = historySummaries,
             onSessionChanged = { session = it },
+            onHistorySearchChanged = { historySearch = it.take(96) },
+            onToggleHistorySort = {
+                historySortOrder = if (historySortOrder == ReportHistorySortOrder.NEWEST_FIRST) {
+                    ReportHistorySortOrder.OLDEST_FIRST
+                } else ReportHistorySortOrder.NEWEST_FIRST
+            },
             onSaveSession = {
                 scope.launch {
                     operationBusy = true
@@ -608,12 +627,17 @@ private fun NativeHome(
     selectedSeries: WeeklySeries?,
     videos: List<WeeklyVideo>,
     history: List<StoredMobileReport>,
+    visibleHistory: List<StoredMobileReport>,
+    historySearch: String,
+    historySortOrder: ReportHistorySortOrder,
     historySummaries: List<ReportHistorySummary>,
     aidOrBvid: String,
     maxVideos: String,
     mode: NativeCollectionMode,
     activeWorkId: String?,
     onSessionChanged: (String) -> Unit,
+    onHistorySearchChanged: (String) -> Unit,
+    onToggleHistorySort: () -> Unit,
     onSaveSession: () -> Unit,
     onClearSession: () -> Unit,
     onCheckLogin: () -> Unit,
@@ -707,7 +731,25 @@ private fun NativeHome(
         }
         if (history.isNotEmpty()) {
             item { Divider(); Text("本机报告历史", style = MaterialTheme.typography.titleMedium) }
-            items(history, key = { it.storageKey }) { entry ->
+            item {
+                OutlinedTextField(
+                    value = historySearch,
+                    onValueChange = onHistorySearchChanged,
+                    label = { Text("按期名、报告 ID 或状态搜索") },
+                    singleLine = true,
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            item {
+                TextButton(onClick = onToggleHistorySort, enabled = !busy) {
+                    Text(if (historySortOrder == ReportHistorySortOrder.NEWEST_FIRST) "时间：最新优先" else "时间：最早优先")
+                }
+            }
+            if (visibleHistory.isEmpty()) {
+                item { Text("没有匹配的报告") }
+            }
+            items(visibleHistory, key = { it.storageKey }) { entry ->
                 Card(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(12.dp)) {
                         Text(entry.seriesName.ifBlank { entry.reportId }, fontWeight = FontWeight.SemiBold,
@@ -754,6 +796,7 @@ private fun NativeReportScreen(
     onExport: () -> Unit,
     onSelectVideo: (MobileVideo) -> Unit,
 ) {
+    val rankings = remember(report.videos) { ReportVideoRankingAnalytics.rank(report.videos) }
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -765,12 +808,57 @@ private fun NativeReportScreen(
         Text("视频 " + report.summary.videos + " · 播放 " + report.summary.views + " · 评论 " + report.summary.comments + " · 弹幕 " + report.summary.danmaku)
         status?.let { Text(it) }
         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (report.videos.isNotEmpty()) {
+                item { Text("视频对比排行", style = MaterialTheme.typography.titleMedium) }
+                item {
+                    VideoRankingCard("播放量", rankings.views, { it.toString() }) { aid ->
+                        report.videos.firstOrNull { it.aid == aid }?.let(onSelectVideo)
+                    }
+                }
+                item {
+                    VideoRankingCard("评论数", rankings.comments, { it.toString() }) { aid ->
+                        report.videos.firstOrNull { it.aid == aid }?.let(onSelectVideo)
+                    }
+                }
+                item {
+                    VideoRankingCard("弹幕数", rankings.danmaku, { it.toString() }) { aid ->
+                        report.videos.firstOrNull { it.aid == aid }?.let(onSelectVideo)
+                    }
+                }
+                item {
+                    VideoRankingCard("负面占比（已分类评论）", rankings.negativeRate, { value ->
+                        value?.let { ((it * 1000).toInt() / 10.0).toString() + "%" } ?: "不可用/无分类"
+                    }) { aid ->
+                        report.videos.firstOrNull { it.aid == aid }?.let(onSelectVideo)
+                    }
+                }
+            }
             items(report.videos, key = { it.aid }) { video ->
                 Card(Modifier.fillMaxWidth().clickable { onSelectVideo(video) }) {
                     Column(Modifier.padding(12.dp)) {
                         Text(video.title, fontWeight = FontWeight.SemiBold)
                         Text("评论 " + video.metrics.comments + " · 弹幕 " + video.metrics.danmaku)
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun <T> VideoRankingCard(
+    title: String,
+    rows: List<RankedVideo<T>>,
+    formatValue: (T) -> String,
+    onSelectAid: (String) -> Unit,
+) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(title, style = MaterialTheme.typography.titleSmall)
+            rows.forEachIndexed { index, row ->
+                Column(Modifier.fillMaxWidth().clickable { onSelectAid(row.aid) }.padding(vertical = 4.dp)) {
+                    Text((index + 1).toString() + ") " + row.title, fontWeight = FontWeight.SemiBold)
+                    Text("aid " + row.aid + " · " + formatValue(row.value))
                 }
             }
         }
