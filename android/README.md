@@ -18,6 +18,6 @@ Optional DeepSeek paid inference, Qwen/BERT/CEmotion/GGUF research pipelines, hu
 
 The project pins AGP 8.7.3, Kotlin/Compose/serialization plugin 2.2.10, Gradle 8.9, JDK 17 and Android SDK 35. Android CI runs gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug and uploads a debug APK only after success. The Windows development machine has no Java/Gradle/Android SDK; no emulator or physical-device UX test has been performed.
 
-Latest verified baseline Android CI run [51298853623](https://github.com/lbw597/bilibili-analyzer/actions/runs/51298853623) for commit `e360442` passed 92 JVM tests and `assembleDebug`, and uploaded test reports and a debug APK. The current v1.1 insights, history-navigation, issue-comparison, and segment-resume changes are awaiting their own CI run. No emulator or physical-device UX test has been performed.
+Latest verified Android CI run [51329395379](https://github.com/lbw597/bilibili-analyzer/actions/runs/51329395379) for commit `40745ac` passed 123 JVM tests with zero failures, errors, or skips, and `assembleDebug`; it uploaded the debug APK and test reports. No emulator or physical-device UX test has been performed.
 
 See the [Android CI workflow](../.github/workflows/android-ci.yml) for the current build result and the [Android port plan](../android-port-plan.md) for remaining parity work.

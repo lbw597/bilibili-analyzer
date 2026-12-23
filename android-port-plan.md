@@ -2,7 +2,7 @@
 
 Android 维护线使用 Kotlin + Jetpack Compose 原生采集与离线报告。采集协议、分页、protobuf、统计和报告契约迁移到 Kotlin；Python 继续作为桌面端与研究实验环境。移动端首版聚焦 B 站周榜/指定视频、评论/弹幕、断点以外的作业恢复、核心统计和本地报告历史，不移植训练环境与桌面 HTML。
 
-本文基于 2026-12-23 的源码盘点和 Android CI。共享 JSON v1.0 仍由 Python exporter 产生；Android 原生采集在有 insights 时写入 v1.1，decoder 兼容 v1.0/v1.1。源码现包含登录、原生采集、WorkManager 任务/逐视频和弹幕分段恢复、加密凭证、本机历史、视频排行、每期汇总和跨期趋势。v1.1 新增高频片段/表情、弹幕情感时间线和上海时区评论小时分布；实际时间线 cap 为 160 桶，配合 200 视频/8 MiB 文件限制与 JSON parser 节点预算。`e360442` 的基线 Android CI [51298853623](https://github.com/lbw597/bilibili-analyzer/actions/runs/51298853623) 通过 92 个 JVM 测试并上传 debug APK；本段后续增加的功能必须再跑 CI，不能由该基线推断已验证。当前没有真机/模拟器体验数据，也没有 release 签名构建。列表示例仍是独立合成样本。
+本文基于 2026-12-23 的源码盘点和 Android CI。共享 JSON v1.0 仍由 Python exporter 产生；Android 原生采集在有 insights 时写入 v1.1，decoder 兼容 v1.0/v1.1。源码现包含登录、原生采集、WorkManager 任务/逐视频和弹幕分段恢复、加密凭证、本机历史、视频排行、每期汇总和跨期趋势。v1.1 新增高频片段/表情、弹幕情感时间线和上海时区评论小时分布；实际时间线 cap 为 160 桶，配合 200 视频/8 MiB 文件限制与 JSON parser 节点预算。提交 `40745ac` 的 Android CI [51329395379](https://github.com/lbw597/bilibili-analyzer/actions/runs/51329395379) 已通过 123 个 JVM 测试并上传 debug APK；当前没有真机/模拟器体验数据，也没有 release 签名构建。列表示例仍是独立合成样本。
 
 ## 1. 已有代码与可复用边界
 
@@ -120,12 +120,12 @@ M0 导出器已实现初版；下表记录其当前验证状态和后续未实�
 | 阶段 | 预计工作量 | 可交付物 | 验收条件 |
 | --- | --- | --- | --- |
 | M0：导出器 | 已完成 | 独立 exporter、v1 schema、完整报告/周报列表合成示例、CLI；不改采集核心 | 已验证稳定内容 hash、JSON Schema 边界、情感分类/弃答/未处理分母、空目录和旧格式、采集状态、collection_metadata 回退、缺失时长为 null、8 MiB 上限且超限不覆盖、运行目录输出保护和离线期名处理；Android 导入性能和真机 UI 尚未测量 |
-| M1：契约与离线报告 | 源码已有 v1.0/v1.1；当前增量待 CI | v1 decoder/encoder、SAF 导入导出、加密 history、每视频 insights、排行和报告详情 | v1.0兼容、v1.1 schema/fixture、200视频×160桶压力测试、CI编译与JVM测试；真机测量待做 |
-| M2：原生采集闭环 | 源码已有；当前增量待 CI | 周榜/指定视频、扫码/SESSDATA、评论模式、弹幕采集、统计、后台作业、局部报告和分段缓存恢复 | 3次有界网络/限流重试；缓存按UUID/aid/cid/segment隔离、CRC与容量限制；CI编译测试、扫码与真机仍待验 |
+| M1：契约与离线报告 | 源码已有；Android CI 已通过 | v1 decoder/encoder、SAF 导入导出、加密 history、每视频 insights、排行和报告详情 | v1.0兼容、v1.1 schema/fixture、200视频×160桶压力测试、123 个 JVM 测试与 `assembleDebug` 已通过；真机测量待做 |
+| M2：原生采集闭环 | 源码已有；Android CI 已通过 | 周榜/指定视频、扫码/SESSDATA、评论模式、弹幕采集、统计、后台作业、局部报告和分段缓存恢复 | 3次有界网络/限流重试；缓存按UUID/aid/cid/segment隔离、CRC与容量限制；CI 已通过，扫码与真机仍待验 |
 | M3：恢复与真机可靠性 | 部分实现，真机待测 | 逐视频和弹幕段 checkpoint；评论仍无页级 checkpoint；低电量/进程结束恢复策略 | Android 8+真机覆盖前后台/飞行模式/412/403/系统杀进程；检查不重复持久化弹幕段 |
 | M4：展示与研究路线 | 部分原生趋势与排行；余项待规划 | 评论/弹幕主题差异、模式/颜色/密度图、梗雷达、受众重合、可选模型、截图/MCP、正式签名 APK/Release | 定义 Python合成 golden fixture 并逐指标比对；模型能力/质量/许可单独决策；正式发布只用签名 release variant |
 
-M0 的结构/业务契约由 Python jsonschema 测试验证，Android Kotlin fixture 会被同一 Schema 检查。Android 工程固定 AGP 8.7.3、Kotlin/Compose 2.2.10、Gradle 8.9、JDK 17 和 SDK 35；run 51282088983 已证明 373b56e 可编译，81 个 JVM tests 全通过。Windows 本机缺 JDK、Gradle 和 SDK，不能本地跑 Kotlin tests。M1 真机目标为 Android 8.0+、4 GB RAM、200 视频/不超过 8 MiB；导入到列表 3 秒内、滚动无持续卡顿，目前没有真机测量。WorkManager 当前在整份作业失败/取消后保存部分报告，不承诺进程被杀后从评论页/弹幕分段继续。
+M0 的结构/业务契约由 Python jsonschema 测试验证，Android Kotlin fixture 会被同一 Schema 检查。Android 工程固定 AGP 8.7.3、Kotlin/Compose 2.2.10、Gradle 8.9、JDK 17 和 SDK 35；run 51329395379 已证明 40745ac 可编译，123 个 JVM tests 全通过并成功组装 debug APK。Windows 本机缺 JDK、Gradle 和 SDK，不能本地跑 Kotlin tests。M1 真机目标为 Android 8.0+、4 GB RAM、200 视频/不超过 8 MiB；导入到列表 3 秒内、滚动无持续卡顿，目前没有真机测量。WorkManager 当前在整份作业失败/取消后保存部分报告，不承诺进程被杀后从评论页/弹幕分段继续。
 
 ## 10. 优先风险与决策门槛
 
@@ -140,4 +140,4 @@ M0 的结构/业务契约由 Python jsonschema 测试验证，Android Kotlin fix
 | P2 | 一开始追求手机离线 LLM 拖慢交付 | 先用读取现成报告验证需求；模型需单独证明质量、体积、延迟和热量可接受 |
 | P2 | 过早让服务端作业控制替代现有 CLI | M0/M1 完成后再决定；先 API 只读，job 状态/权限另设计 |
 
-当前已从离线阅读器扩展到原生扫码登录、直接 B 站 API、评论/弹幕采集、核心统计、持久报告作业及报告期级聚合；这仍不是与桌面所有可选功能等价。逐页 checkpoint、模型/标注研究、截图/MCP 和更复杂跨周展示继续列入后续里程碑。扫码登录 UI 与报告期汇总已通过 373b56e 的 Android CI；Android 8+ 真机体验、实际扫码登录流程和正式 Release 构建尚待实施与验收。
+当前已从离线阅读器扩展到原生扫码登录、直接 B 站 API、评论/弹幕采集、核心统计、持久报告作业及报告期级聚合；这仍不是与桌面所有可选功能等价。评论页级 checkpoint、模型/标注研究、截图/MCP 和更复杂跨周展示继续列入后续里程碑。扫码登录 UI、报告期汇总、v1.1 insights、跨期比较和弹幕分段恢复已通过 40745ac 的 Android CI；Android 8+ 真机体验、实际扫码登录流程和正式 Release 构建尚待实施与验收。
