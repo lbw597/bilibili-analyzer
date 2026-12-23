@@ -161,7 +161,7 @@ class BilibiliCollectorSourcesTest {
             assertEquals(1, transport.binaryCalls)
 
             assertTrue(source.fetchSegment(workId, videoAid = 11, cid = 55, segmentIndex = 2).isEmpty())
-            assertTrue(source.fetchSegment(workId, videoAid = 11, cid = 55, segmentIndex = 2).isEmpty())
+            assertEquals(1, source.fetchSegment(workId, videoAid = 11, cid = 55, segmentIndex = 2).size)
             assertEquals(3, transport.binaryCalls) // HTTP 404 is unavailable and is not cached.
 
             source.fetchSegment(UUID.randomUUID(), videoAid = 11, cid = 55, segmentIndex = 1)
