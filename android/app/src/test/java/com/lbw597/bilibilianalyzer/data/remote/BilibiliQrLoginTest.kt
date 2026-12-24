@@ -24,6 +24,30 @@ class BilibiliQrLoginTest {
     }
 
     @Test
+    fun currentAccountHostQrUrlIsAccepted() = runBlocking {
+        val transport = QueueTransport(
+            BilibiliQrHttpResponse(
+                200,
+                """{"code":0,"data":{"url":"https://account.bilibili.com/h5/account-h5/auth/scan-web?token=qr","qrcode_key":"opaque-key"}}""",
+            ),
+        )
+        val challenge = BilibiliQrLogin(transport, { 1_500L }).start()
+        assertTrue(challenge.url.startsWith("https://account.bilibili.com/"))
+    }
+
+    @Test
+    fun accountHostLookalikeIsRejected() = runBlocking {
+        val transport = QueueTransport(
+            BilibiliQrHttpResponse(
+                200,
+                """{"code":0,"data":{"url":"https://account.bilibili.com.evil.example/scan?token=qr","qrcode_key":"opaque-key"}}""",
+            ),
+        )
+        val error = expectQrFailure { BilibiliQrLogin(transport, { 1_750L }).start() }
+        assertEquals(BilibiliQrFailureKind.MALFORMED_RESPONSE, error.kind)
+    }
+
+    @Test
     fun successfulCookieIsValidatedAndRedactedFromResultString() = runBlocking {
         val transport = QueueTransport(generateResponse(), pollResponse(0, setCookies = listOf("SESSDATA=synthetic-session-cookie-123; Path=/; HttpOnly")))
         val login = BilibiliQrLogin(transport, { 2_000L })

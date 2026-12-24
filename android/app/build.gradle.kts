@@ -5,6 +5,31 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
+val releaseStoreFile = providers.environmentVariable("ANDROID_RELEASE_STORE_FILE").orNull
+val releaseStorePassword = providers.environmentVariable("ANDROID_RELEASE_STORE_PASSWORD").orNull
+val releaseKeyAlias = providers.environmentVariable("ANDROID_RELEASE_KEY_ALIAS").orNull
+val releaseKeyPassword = providers.environmentVariable("ANDROID_RELEASE_KEY_PASSWORD").orNull
+val releaseSigningValues = listOf(releaseStoreFile, releaseStorePassword, releaseKeyAlias, releaseKeyPassword)
+val validateReleaseSigningEnvironment = tasks.register("validateReleaseSigningEnvironment") {
+    group = "verification"
+    description = "Checks that all private release signing environment variables are configured."
+    inputs.property("releaseSigningConfigured", releaseSigningValues.all { !it.isNullOrBlank() })
+    doLast {
+        if (inputs.properties["releaseSigningConfigured"] != true) {
+            throw GradleException(
+                "Release signing requires ANDROID_RELEASE_STORE_FILE, ANDROID_RELEASE_STORE_PASSWORD, " +
+                    "ANDROID_RELEASE_KEY_ALIAS and ANDROID_RELEASE_KEY_PASSWORD.",
+            )
+        }
+    }
+}
+
+tasks.configureEach {
+    if (name in setOf("validateSigningRelease", "packageRelease", "signReleaseBundle", "assembleRelease", "bundleRelease")) {
+        dependsOn(validateReleaseSigningEnvironment)
+    }
+}
+
 android {
     namespace = "com.lbw597.bilibilianalyzer"
     compileSdk = 35
@@ -19,6 +44,19 @@ android {
     }
 
     buildFeatures { compose = true }
+    signingConfigs {
+        create("release") {
+            releaseStoreFile?.takeIf { it.isNotBlank() }?.let { storeFile = file(it) }
+            storePassword = releaseStorePassword
+            keyAlias = releaseKeyAlias
+            keyPassword = releaseKeyPassword
+        }
+    }
+    buildTypes {
+        getByName("release") {
+            signingConfig = signingConfigs.getByName("release")
+        }
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

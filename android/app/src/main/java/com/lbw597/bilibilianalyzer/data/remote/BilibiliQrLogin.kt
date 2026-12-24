@@ -188,7 +188,7 @@ class BilibiliQrLogin internal constructor(
     }
 
     private fun validateOfficialUrl(raw: String): String =
-        validateUrl(raw, setOf(PASSPORT_HOST)).toString()
+        validateUrl(raw, setOf(PASSPORT_HOST, ACCOUNT_HOST)).toString()
 
     private fun validateCallbackUrl(raw: String): HttpUrl =
         validateUrl(raw, setOf(PASSPORT_HOST, CALLBACK_HOST))
@@ -207,6 +207,7 @@ class BilibiliQrLogin internal constructor(
 
     private companion object {
         const val PASSPORT_HOST = "passport.bilibili.com"
+        const val ACCOUNT_HOST = "account.bilibili.com"
         const val CALLBACK_HOST = "passport.biligame.com"
         const val HTTPS_PORT = 443
         const val QR_SUCCESS = 0L

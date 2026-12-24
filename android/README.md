@@ -4,7 +4,7 @@ The Android app is a native-first client for the project's core collection workf
 
 ## Implemented in source
 
-- Kotlin/Jetpack Compose UI for a WebView-based Bilibili passport login entry, QR login fallback, advanced manual SESSDATA setup, login checks, weekly-series selection, direct aid/BV input, comment strategy and 20/50/100-page sampling budgets, background task progress/cancel, searchable/sortable report history, adjacent-issue trends, import/export, per-video details, native insight charts, and within-report rankings for views/comments/danmaku/negative share. The passport WebView reached 70% on the API 37 emulator but did not render its login controls during the smoke window; treat that entry as unverified and use the QR fallback until device validation confirms it.
+- Kotlin/Jetpack Compose UI for a WebView-based Bilibili passport login entry, QR login fallback, advanced manual SESSDATA setup, login checks, weekly-series selection, direct aid/BV input, comment strategy and 20/50/100-page sampling budgets, background task progress/cancel, searchable/sortable report history, adjacent-issue trends, import/export, per-video details, native insight charts, and within-report rankings for views/comments/danmaku/negative share. The passport WebView rendered its login controls through two consecutive close-and-reopen cycles on the OnePlus PJZ110; account, captcha, and password submission in the WebView remain unverified, while real QR login passed.
 - OkHttp clients pinned to HTTPS api.bilibili.com with bounded timeouts/response sizes, WBI signing, weekly list/video details, login status, comment page adapters and danmaku protobuf segment adapters. Credentials are stored in AndroidKeyStore-backed AES/GCM envelopes in app-private storage; credentials and raw comment text are never placed in WorkManager input or notifications.
 - Sequential WorkManager jobs with persisted progress, foreground notification, cancellation and partial reports. Successfully parsed danmaku segments are atomically cached per work UUID/video/cid/segment with CRC32, 4 MiB per-segment and 32 MiB per-work limits; cache hits skip the network. Network/rate-limit failures receive up to three total worker attempts with exponential backoff. Comment-page checkpoint recovery and explicit-cancel cleanup are implemented. A completed report uses stable Work UUID report/run identities; a restarted Worker validates and returns an already-stored complete report before collection. Report-store lookup failures retry up to three Worker attempts while preserving collection checkpoints. A partial report saved before a later completed report may remain as a separate history snapshot.
 - Pure Kotlin comment pager, protobuf danmaku reader, adaptive limiter, dictionary sentiment and per-video statistics/summary builder. Reports use the shared versioned mobile-report JSON contract and are validated on encode/decode. Native insights use v1.1 with at most 160 danmaku timeline buckets per video so 200 videos fit the strict parser node budget; v1.0 reports without insights remain compatible.
@@ -12,7 +12,7 @@ The Android app is a native-first client for the project's core collection workf
 
 ## Remaining desktop feature parity
 
-Optional DeepSeek paid inference, Qwen/BERT/CEmotion/GGUF research pipelines, human annotation experiments, comment-vs-danmaku topic divergence, meme radar, audience overlap, frame capture/MCP prompts, and desktop Markdown/HTML/PNG rendering are not ported. The native token fragments are bounded lexical/ngram counts, not jieba-equivalent keyword extraction. Local period summaries aggregate the latest 20 stored reports, while cross-issue trends compare per-video comments/danmaku and classified negative share; metric rankings use each report's own videos. There is no report-list server API yet. Real-device validation remains.
+Optional DeepSeek paid inference, Qwen/BERT/CEmotion/GGUF research pipelines, human annotation experiments, comment-vs-danmaku topic divergence, meme radar, audience overlap, frame capture/MCP prompts, and desktop Markdown/HTML/PNG rendering are not ported. The native token fragments are bounded lexical/ngram counts, not jieba-equivalent keyword extraction. Local period summaries aggregate the latest 20 stored reports, while cross-issue trends compare per-video comments/danmaku and classified negative share; metric rankings use each report's own videos. There is no report-list server API yet. Core workflows passed real-device validation; full unbounded collection and WebView account, captcha, and password submission remain unverified.
 
 ## Build and validation
 
@@ -20,6 +20,51 @@ The project pins AGP 8.7.3, Kotlin/Compose/serialization plugin 2.2.10, Gradle 8
 
 The Windows machine now has Android Studio 2026.2.3, JDK 17 and Android SDK 35. In Android Studio, choose JDK 17 under Settings > Build, Execution, Deployment > Build Tools > Gradle > Gradle JDK. Its bundled JBR 25.0.4.1 fails the current Kotlin tooling with `IllegalArgumentException: 25.0.4.1`; use JDK 17 for Gradle.
 
-Verified Android CI run [51365194693](https://github.com/lbw597/bilibili-analyzer/actions/runs/51365194693) for commit `06d55d7` passed 134 JVM tests and `assembleDebug`; it uploaded the debug APK and test reports. The latest source, including the passport WebView entry and comment sampling budgets, passed the full local Gradle 8.9 wrapper build with JDK 17: 21 suites, 145 tests, zero failures, errors, or skips, and `assembleDebug` succeeded. Commit `6e47a5c` passed CI with 139 tests; the current login and sampling-budget changes are awaiting their own remote CI result. The latest APK installed and launched successfully on the `Medium_Phone_API_37.0` emulator; the NativeActivity was resumed. Physical-device UX and live QR login remain unverified.
+Verified Android CI run [51365194693](https://github.com/lbw597/bilibili-analyzer/actions/runs/51365194693) for commit `06d55d7` passed 134 JVM tests and `assembleDebug`; it uploaded the debug APK and test reports. The final local Gradle 8.9/JDK 17 run passed 21 suites and 147 tests with zero failures, errors, or skips. Signed Release APK and AAB artifacts were built after the QR host allowlist, WebView lifecycle, report safe-area, and Gradle gate changes; APK v2 signature verification and `jarsigner -verify` for the AAB passed, and the APK manifest reports `debuggable=false`. On a OnePlus PJZ110 running Android 16/API 36, real QR login succeeded and in-app `checkLogin` reported a valid session. After force-stopping and restarting the app, the encrypted session was restored and online `checkLogin` still reported valid. The passport WebView rendered its login controls through two consecutive close-and-reopen cycles; no account, captcha, or password was submitted. The app loaded weekly issue 404 with 50 videos, and both direct aid and BV input loaded successfully. Real-device MAXIMIZED and TIME runs, each configured for one video and a 20-page budget, both generated partial-sample reports: MAXIMIZED collected 772 comments and 15,155 danmaku; TIME collected 395 comments and 15,175 danmaku. SAF report export, idempotent reimport of the same file, synthetic JSON import, a no-result history search, both sort orders, and delete confirmation all passed on device. A full unbounded collection has not been started on the device; the full collection path is covered by unit tests.
+
+The final signed APK was installed on the OnePlus device after the latest input-validation fix. Invalid BV input (`BV`) and invalid aid input (`0`) each showed a specific format error in the idle operation status, and a follow-up login check still reported the saved session as valid.
+
+## Local signed Release APK and AAB
+
+Run these commands from `android/` in PowerShell with JDK 17 and Android SDK Build Tools 35.0.0 installed. Reuse the existing release keystore for every update. Only for a first release with no existing signing key, generate one interactively; `keytool` will prompt for the passwords and certificate details:
+
+```powershell
+& "$env:JAVA_HOME\bin\keytool.exe" -genkeypair -v -keystore .\bilibili-analyzer-release.jks -alias bilibili-analyzer-release -keyalg RSA -keysize 4096 -validity 10000
+```
+
+Create the local `android/.env.release` with one literal `NAME=value` assignment per line, without `export` or surrounding quotes. It must define all four variables below. Keep passwords out of command history and build logs.
+
+| Variable | Value to store locally |
+| --- | --- |
+| `ANDROID_RELEASE_STORE_FILE` | Absolute path to the release keystore |
+| `ANDROID_RELEASE_STORE_PASSWORD` | Keystore password |
+| `ANDROID_RELEASE_KEY_ALIAS` | Alias of the existing signing key |
+| `ANDROID_RELEASE_KEY_PASSWORD` | Signing-key password |
+
+Load the file into the current PowerShell process and build both release formats after the JVM tests pass. The loader does not print values:
+
+```powershell
+Get-Content -LiteralPath .\.env.release | ForEach-Object {
+    if ($_ -match '^(ANDROID_RELEASE_(?:STORE_FILE|STORE_PASSWORD|KEY_ALIAS|KEY_PASSWORD))=(.*)$') {
+        [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
+    } elseif ($_ -notmatch '^\s*(#.*)?$') {
+        throw 'Invalid release environment entry; use literal NAME=value lines.'
+    }
+}
+.\gradlew.bat --no-daemon :app:testDebugUnitTest :app:assembleRelease :app:bundleRelease
+if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
+```
+
+The signed outputs are `android/app/build/outputs/apk/release/app-release.apk` and `android/app/build/outputs/bundle/release/app-release.aab`, relative to the repository root. Verify the APK signature before distributing it:
+
+```powershell
+$releaseSdk = if ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } elseif ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { Join-Path $env:LOCALAPPDATA 'Android\Sdk' }
+& (Join-Path $releaseSdk 'build-tools\35.0.0\apksigner.bat') verify --verbose --print-certs .\app\build\outputs\apk\release\app-release.apk
+if ($LASTEXITCODE -ne 0) { throw 'APK signature verification failed.' }
+& "$env:JAVA_HOME\bin\jarsigner.exe" -verify .\app\build\outputs\bundle\release\app-release.aab
+if ($LASTEXITCODE -ne 0) { throw 'AAB signature verification failed.' }
+```
+
+The repository ignores `*.jks`, `*.keystore`, `*.p12`, and `.env.release`; never force-add or commit them. Back up the keystore, its alias, and both passwords in a private, access-controlled location separate from the working copy before publishing. Keep this signing identity for future updates: losing the key or passwords can prevent updating APKs already installed under this identity.
 
 See the [Android CI workflow](../.github/workflows/android-ci.yml) for the current build result and the [Android port plan](../android-port-plan.md) for remaining parity work.

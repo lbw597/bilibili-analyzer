@@ -50,6 +50,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.lbw597.bilibilianalyzer.data.security.SessdataNormalizer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -103,6 +106,7 @@ internal fun BilibiliPassportLoginDialog(
     onVerifySession: suspend (String) -> PassportLoginVerification,
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     var status by remember { mutableStateOf("正在打开 B 站官方登录页…") }
     var pageLoading by remember { mutableStateOf(true) }
@@ -110,8 +114,8 @@ internal fun BilibiliPassportLoginDialog(
     var verifying by remember { mutableStateOf(false) }
     var pageFailed by remember { mutableStateOf(false) }
     var externalUrl by remember { mutableStateOf<String?>(null) }
-    val disposed = remember { AtomicBoolean(false) }
-    val webView = remember(context) {
+    val disposed = remember(context, lifecycleOwner) { AtomicBoolean(false) }
+    val webView = remember(context, lifecycleOwner) {
         WebView(context).apply {
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -180,7 +184,7 @@ internal fun BilibiliPassportLoginDialog(
         }
     }
 
-    DisposableEffect(webView) {
+    DisposableEffect(webView, lifecycleOwner) {
         disposed.set(false)
         var pageLoadGeneration = 0
         val client = object : WebViewClient() {
@@ -292,14 +296,31 @@ internal fun BilibiliPassportLoginDialog(
         val cookies = CookieManager.getInstance()
         cookies.setAcceptCookie(true)
         cookies.flush()
+        // Keep lifecycle changes local; WebView timer APIs affect every WebView in the process.
+        val lifecycle = lifecycleOwner.lifecycle
+        val lifecycleObserver = LifecycleEventObserver { _, event ->
+            if (!disposed.get()) {
+                when (event) {
+                    Lifecycle.Event.ON_RESUME -> webView.onResume()
+                    Lifecycle.Event.ON_PAUSE -> webView.onPause()
+                    else -> Unit
+                }
+            }
+        }
+        lifecycle.addObserver(lifecycleObserver)
+        if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            webView.onResume()
+        } else {
+            webView.onPause()
+        }
         webView.loadUrl(PASSPORT_LOGIN_URL)
 
         onDispose {
             disposed.set(true)
+            lifecycle.removeObserver(lifecycleObserver)
             runCatching {
                 webView.stopLoading()
                 webView.onPause()
-                webView.pauseTimers()
                 webView.loadUrl("about:blank")
                 webView.clearHistory()
                 webView.clearCache(true)

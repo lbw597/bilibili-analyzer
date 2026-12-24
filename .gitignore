@@ -2,6 +2,13 @@
 .sessdata
 .deepseek_key
 
+# Android release signing material (keep private and out of Git)
+*.jks
+*.keystore
+*.p12
+keystore.properties
+.env.release
+
 # 输出目录（分析结果，体积大）
 bilibili_output/
 output/

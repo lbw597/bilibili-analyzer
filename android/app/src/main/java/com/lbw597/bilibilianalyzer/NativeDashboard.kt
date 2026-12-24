@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -540,17 +541,24 @@ fun NativeDashboard(activity: ComponentActivity) {
                 scope.launch {
                     val raw = aidOrBvid.trim()
                     if (raw.isEmpty()) { status = "请输入视频 aid 或 BV 号"; return@launch }
+                    val bvid = raw.takeIf { it.startsWith("BV", true) }?.let { "BV" + it.drop(2) }
+                    val aid = if (bvid == null) raw.toLongOrNull()?.takeIf { it > 0 } else null
+                    if (bvid != null && !nativeBvidPattern.matches(bvid)) {
+                        status = "BV 号格式无效"
+                        return@launch
+                    }
+                    if (bvid == null && aid == null) {
+                        status = "aid 格式无效"
+                        return@launch
+                    }
                     operationBusy = true
                     try {
                         val detail = withContext(Dispatchers.IO) {
                             val api = createBilibiliApi(session)
-                            if (raw.startsWith("BV", true)) {
-                                val bvid = "BV" + raw.drop(2)
-                                require(nativeBvidPattern.matches(bvid)) { "BV 号格式无效" }
-                                api.fetchVideoDetails(bvid = bvid)
-                            } else {
-                                val aid = raw.toLongOrNull()?.takeIf { it > 0 } ?: error("aid 格式无效")
-                                api.fetchVideoDetails(aid = aid)
+                            when {
+                                bvid != null -> api.fetchVideoDetails(bvid = bvid)
+                                aid != null -> api.fetchVideoDetails(aid = aid)
+                                else -> error("aid 格式无效")
                             }
                         }
                         videos = listOf(WeeklyVideo(
@@ -848,6 +856,16 @@ private fun NativeHome(
                         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
                             Text("正在准备…")
+                        }
+                    } else if (!status.isNullOrBlank()) {
+                        Card(Modifier.fillMaxWidth()) {
+                            Column(
+                                Modifier.fillMaxWidth().padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text("最近操作", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(status.orEmpty(), style = MaterialTheme.typography.bodyMedium)
+                            }
                         }
                     }
                 }
@@ -1228,17 +1246,32 @@ private fun NativeReportScreen(
     onSelectVideo: (MobileVideo) -> Unit,
 ) {
     val rankings = remember(report.videos) { ReportVideoRankingAnalytics.rank(report.videos) }
-    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
-        Spacer(Modifier.height(8.dp))
+    val taskLabel = when (report.collectorStatus) {
+        "complete" -> "任务完成"
+        "partial" -> "任务部分完成"
+        else -> "任务状态未知"
+    }
+    val taskProgress = if (report.completedVideos != null && report.plannedVideos != null) {
+        " · 视频任务 ${report.completedVideos}/${report.plannedVideos}"
+    } else ""
+    val completeSamples = report.videos.count { it.collectionCompleteness == "complete" }
+    val partialSamples = report.videos.count { it.collectionCompleteness == "partial" }
+    val unknownSamples = report.videos.size - completeSamples - partialSamples
+    Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 16.dp, vertical = 8.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = onBack) { Text("返回") }
-            Button(onClick = onExport, enabled = !busy) { Text("导出 JSON") }
+            Button(onClick = onBack, modifier = Modifier.heightIn(min = 48.dp)) { Text("返回") }
+            Button(onClick = onExport, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp)) { Text("导出 JSON") }
         }
-        Text(report.seriesName.ifBlank { "分析报告" }, style = MaterialTheme.typography.headlineSmall)
-        Text(report.reportId + " · " + report.collectorStatus)
-        Text("视频 " + report.summary.videos + " · 播放 " + report.summary.views + " · 评论 " + report.summary.comments + " · 弹幕 " + report.summary.danmaku)
-        status?.let { Text(it) }
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            item {
+                Text(report.seriesName.ifBlank { "分析报告" }, style = MaterialTheme.typography.headlineSmall)
+                Text(taskLabel + taskProgress)
+                Text(report.reportId, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("视频 " + report.summary.videos + " · 播放 " + report.summary.views + " · 评论样本 " + report.summary.comments + " · 弹幕 " + report.summary.danmaku)
+                Text("评论范围：已到接口末页 $completeSamples · 部分采样 $partialSamples · 覆盖未知 $unknownSamples")
+                Text("任务状态按视频处理进度统计；评论采集范围见各视频。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                status?.let { Text(it) }
+            }
             if (report.videos.isNotEmpty()) {
                 item { Text("视频对比排行", style = MaterialTheme.typography.titleMedium) }
                 item {
@@ -1268,7 +1301,8 @@ private fun NativeReportScreen(
                 Card(Modifier.fillMaxWidth().clickable { onSelectVideo(video) }) {
                     Column(Modifier.padding(12.dp)) {
                         Text(video.title, fontWeight = FontWeight.SemiBold)
-                        Text("评论 " + video.metrics.comments + " · 弹幕 " + video.metrics.danmaku)
+                        Text("评论样本 " + video.metrics.comments + " · 弹幕 " + video.metrics.danmaku)
+                        Text(commentCollectionLabel(video), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
@@ -1299,17 +1333,18 @@ private fun <T> VideoRankingCard(
 @Composable
 private fun VideoDetail(video: MobileVideo, onBack: () -> Unit) {
     val context = LocalContext.current
-    Column(Modifier.fillMaxSize().padding(16.dp)) {
-        Button(onClick = onBack) { Text("返回报告") }
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp)) {
+        Button(onClick = onBack, modifier = Modifier.heightIn(min = 48.dp)) { Text("返回报告") }
+        LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             item {
                 Text(video.title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                 Text("UP：" + video.ownerName.ifBlank { "未知" })
-                Text("采集：" + video.collectionStrategy + " / " + video.collectionCompleteness)
-                Text("播放 " + video.metrics.views + " · 评论 " + video.metrics.comments + " · 回复 " + video.metrics.subReplies)
+                Text("评论采集：" + commentCollectionLabel(video))
+                video.reportedTotal?.let { Text("接口报告评论总数：" + it) }
+                Text("播放 " + video.metrics.views + " · 评论样本 " + video.metrics.comments + " · 已采集回复 " + video.metrics.subReplies)
                 Text("弹幕 " + video.metrics.danmaku + " · " + video.metrics.danmakuDensityPerMinute + " 条/分钟")
                 Text("情感（" + video.sentiment.method + "）：正 " + video.sentiment.positive + " · 中 " + video.sentiment.neutral + " · 负 " + video.sentiment.negative)
-                Text("覆盖 " + (video.sentiment.coverage * 100).toInt() + "% · 未处理 " + video.sentiment.unprocessed)
+                Text("情感分析覆盖 " + (video.sentiment.coverage * 100).toInt() + "% · 未处理 " + video.sentiment.unprocessed)
                 video.bilibiliUrl?.let { url -> Button(onClick = { openVideo(context, url) }) { Text("在 Bilibili 打开") } }
             }
             item {
@@ -1337,6 +1372,21 @@ private fun VideoDetail(video: MobileVideo, onBack: () -> Unit) {
             }
         }
     }
+}
+
+private fun commentCollectionLabel(video: MobileVideo): String {
+    val strategy = when (video.collectionStrategy) {
+        "time" -> "时间采样"
+        "maximized" -> "综合采样"
+        "full" -> "完整遍历"
+        else -> "方式未知"
+    }
+    val completeness = when (video.collectionCompleteness) {
+        "complete" -> "已到接口末页"
+        "partial" -> "部分采样"
+        else -> "覆盖未知"
+    }
+    return "$strategy · $completeness"
 }
 
 private fun openVideo(context: android.content.Context, url: String) {
