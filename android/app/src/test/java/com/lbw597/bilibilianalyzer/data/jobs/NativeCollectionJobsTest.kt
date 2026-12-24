@@ -390,6 +390,13 @@ class NativeCollectionJobsTest {
     }
 
     @Test
+    fun completedReportLookupRetriesOnlyBeforeTheThirdTotalAttempt() {
+        assertTrue(shouldRetryCompletedReportLookup(runAttemptCount = 0))
+        assertTrue(shouldRetryCompletedReportLookup(runAttemptCount = 1))
+        assertFalse(shouldRetryCompletedReportLookup(runAttemptCount = 2))
+    }
+
+    @Test
     fun transientRetryKeepsSegmentReportCheckpointWithoutSavingDuplicatePartialReports() = runBlocking {
         val workId = UUID.randomUUID()
         val checkpoints = InMemoryCheckpointStore()

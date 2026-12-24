@@ -598,6 +598,9 @@ internal fun shouldRetryNativeCollection(failure: NativeCollectionFailure?, runA
     failure in setOf(NativeCollectionFailure.NETWORK, NativeCollectionFailure.RATE_LIMITED) &&
         runAttemptCount < NativeCollectionJobs.MAX_WORKER_ATTEMPTS - 1
 
+internal fun shouldRetryCompletedReportLookup(runAttemptCount: Int): Boolean =
+    runAttemptCount < NativeCollectionJobs.MAX_WORKER_ATTEMPTS - 1
+
 /** Clears only after the runner reports a fully persisted successful report. */
 internal fun clearDanmakuSegmentCheckpointOnSuccess(
     store: DanmakuSegmentCheckpointStore,
@@ -675,7 +678,11 @@ class NativeCollectionWorker(context: Context, private val workerParameters: and
         } catch (_: Exception) {
             // This is a read-only recovery probe. Keep every collection checkpoint if the report
             // store cannot be read, so a storage hiccup does not discard collected progress.
-            return Result.failure(workDataOf(NativeCollectionJobs.OUTPUT_FAILURE to NativeCollectionFailure.STORAGE.name))
+            return if (shouldRetryCompletedReportLookup(runAttemptCount)) {
+                Result.retry()
+            } else {
+                Result.failure(workDataOf(NativeCollectionJobs.OUTPUT_FAILURE to NativeCollectionFailure.STORAGE.name))
+            }
         }
         if (completedCollection != null) {
             if (clearExplicitCancellationCheckpoints(segmentCheckpointStore, checkpointStore, workerParameters.id, commentCheckpointStore)) {
