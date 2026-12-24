@@ -83,12 +83,16 @@ data class NativeCollectionRequest(
     val maxVideos: Int,
     val strategy: NativeCommentStrategy,
     val directAid: Long? = null,
+    val maxCommentPagesPerSort: Int = DEFAULT_COMMENT_PAGES_PER_SORT,
 ) {
     init {
         if (seriesNumber != null && seriesNumber <= 0) throw InvalidCollectionRequestException("Invalid series number")
         if (directAid != null && directAid <= 0) throw InvalidCollectionRequestException("Invalid video aid")
         if (seriesNumber != null && directAid != null) throw InvalidCollectionRequestException("Choose a series or one video")
         if (maxVideos !in 1..MAX_VIDEOS_PER_JOB) throw InvalidCollectionRequestException("Invalid video limit")
+        if (maxCommentPagesPerSort !in COMMENT_PAGE_BUDGETS) {
+            throw InvalidCollectionRequestException("Invalid comment page budget")
+        }
     }
 
     companion object {
@@ -97,6 +101,9 @@ data class NativeCollectionRequest(
         const val KEY_MAX_VIDEOS = "max_videos"
         const val KEY_STRATEGY = "strategy"
         const val KEY_DIRECT_AID = "direct_aid"
+        const val KEY_MAX_COMMENT_PAGES_PER_SORT = "max_comment_pages_per_sort"
+        const val DEFAULT_COMMENT_PAGES_PER_SORT = 100
+        val COMMENT_PAGE_BUDGETS = setOf(20, 50, 100)
     }
 }
 
@@ -124,6 +131,14 @@ interface NativeCollectionBackend {
     suspend fun listVideos(number: Long): List<WeeklyVideo>
     suspend fun videoByAid(aid: Long): WeeklyVideo
     suspend fun collectVideo(video: WeeklyVideo, strategy: NativeCommentStrategy, onStage: suspend (String) -> Unit): CollectedVideoAnalysis
+
+    /** Budget-aware extension keeps existing backend implementations source-compatible. */
+    suspend fun collectVideo(
+        video: WeeklyVideo,
+        strategy: NativeCommentStrategy,
+        maxCommentPagesPerSort: Int,
+        onStage: suspend (String) -> Unit,
+    ): CollectedVideoAnalysis = collectVideo(video, strategy, onStage)
 }
 
 fun interface NativeCollectionReportSink { fun save(report: MobileReport): String }
@@ -216,11 +231,12 @@ class FileNativeCollectionCheckpointStore(private val privateDirectory: File) : 
     }
 }
 
-private fun nativeCollectionFingerprint(request: NativeCollectionRequest, videos: List<WeeklyVideo>): String {
+internal fun nativeCollectionFingerprint(request: NativeCollectionRequest, videos: List<WeeklyVideo>): String {
     val canonical = buildString {
         append(request.seriesNumber ?: "-").append('|')
         append(request.directAid ?: "-").append('|')
         append(request.maxVideos).append('|').append(request.strategy.code).append('|')
+        append(request.maxCommentPagesPerSort).append('|')
         videos.forEach { append(it.aid).append(',') }
     }
     return MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray(StandardCharsets.UTF_8))
@@ -288,7 +304,7 @@ class NativeCollectionRunner(
                 }
                 try {
                     onProgress(NativeCollectionProgress(completedCount, videos.size, currentIndex, "video"))
-                    val analysis = backend.collectVideo(video, request.strategy) { stage ->
+                    val analysis = backend.collectVideo(video, request.strategy, request.maxCommentPagesPerSort) { stage ->
                         onProgress(NativeCollectionProgress(completedCount, videos.size, currentIndex, stage.take(48)))
                     }
                     completed += analysis
@@ -465,7 +481,16 @@ class BilibiliNativeCollectionBackend(
         )
     }
 
-    override suspend fun collectVideo(video: WeeklyVideo, strategy: NativeCommentStrategy, onStage: suspend (String) -> Unit): CollectedVideoAnalysis {
+    override suspend fun collectVideo(video: WeeklyVideo, strategy: NativeCommentStrategy, onStage: suspend (String) -> Unit): CollectedVideoAnalysis =
+        collectVideo(video, strategy, NativeCollectionRequest.DEFAULT_COMMENT_PAGES_PER_SORT, onStage)
+
+    override suspend fun collectVideo(
+        video: WeeklyVideo,
+        strategy: NativeCommentStrategy,
+        maxCommentPagesPerSort: Int,
+        onStage: suspend (String) -> Unit,
+    ): CollectedVideoAnalysis {
+        require(maxCommentPagesPerSort in NativeCollectionRequest.COMMENT_PAGE_BUDGETS)
         onStage("details")
         val details = api.fetchVideoDetails(aid = video.aid)
         onStage("comments")
@@ -475,9 +500,10 @@ class BilibiliNativeCollectionBackend(
             checkpointStore = commentCheckpointStore,
             workId = segmentWorkId,
         )
+        val pageBudget = commentPageBudgetForStrategy(strategy, maxCommentPagesPerSort)
         val collection = when (strategy) {
-            NativeCommentStrategy.TIME -> pager.collectTimeOnly(video.aid)
-            NativeCommentStrategy.MAXIMIZED -> pager.collectMaximized(video.aid)
+            NativeCommentStrategy.TIME -> pager.collectTimeOnly(video.aid, maxPages = requireNotNull(pageBudget))
+            NativeCommentStrategy.MAXIMIZED -> pager.collectMaximized(video.aid, maxPagesPerMode = requireNotNull(pageBudget))
             NativeCommentStrategy.FULL -> pager.collectFull(video.aid)
         }
         val rawDanmaku = collectDanmaku(video, details, onStage)
@@ -530,6 +556,16 @@ class BilibiliNativeCollectionBackend(
     }
 }
 
+internal fun commentPageBudgetForStrategy(strategy: NativeCommentStrategy, requestedBudget: Int): Int? {
+    if (requestedBudget !in NativeCollectionRequest.COMMENT_PAGE_BUDGETS) {
+        throw InvalidCollectionRequestException("Invalid comment page budget")
+    }
+    return when (strategy) {
+        NativeCommentStrategy.TIME, NativeCommentStrategy.MAXIMIZED -> requestedBudget
+        NativeCommentStrategy.FULL -> null
+    }
+}
+
 /** Stable public job API. Cookie, user text, and comment payloads never enter WorkManager Data/notifications. */
 object NativeCollectionJobs {
     private const val UNIQUE_NAME = "bilibili-native-series-collection"
@@ -545,14 +581,16 @@ object NativeCollectionJobs {
     private const val NO_SERIES = Long.MIN_VALUE
 
     fun schedule(context: Context, seriesNumber: Long? = null, maxVideos: Int = 20,
-                 strategy: NativeCommentStrategy = NativeCommentStrategy.MAXIMIZED, directAid: Long? = null): UUID {
-        val input = NativeCollectionRequest(seriesNumber, maxVideos, strategy, directAid)
+                 strategy: NativeCommentStrategy = NativeCommentStrategy.MAXIMIZED, directAid: Long? = null,
+                 maxCommentPagesPerSort: Int = NativeCollectionRequest.DEFAULT_COMMENT_PAGES_PER_SORT): UUID {
+        val input = NativeCollectionRequest(seriesNumber, maxVideos, strategy, directAid, maxCommentPagesPerSort)
         val work = OneTimeWorkRequestBuilder<NativeCollectionWorker>()
             .setInputData(workDataOf(
                 NativeCollectionRequest.KEY_SERIES_NUMBER to (input.seriesNumber ?: NO_SERIES),
                 NativeCollectionRequest.KEY_MAX_VIDEOS to input.maxVideos,
                 NativeCollectionRequest.KEY_STRATEGY to input.strategy.code,
                 NativeCollectionRequest.KEY_DIRECT_AID to (input.directAid ?: 0L),
+                NativeCollectionRequest.KEY_MAX_COMMENT_PAGES_PER_SORT to input.maxCommentPagesPerSort,
             ))
             .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
@@ -590,6 +628,10 @@ object NativeCollectionJobs {
             input.getInt(NativeCollectionRequest.KEY_MAX_VIDEOS, 20),
             NativeCommentStrategy.fromCode(input.getString(NativeCollectionRequest.KEY_STRATEGY) ?: "maximized"),
             aid.takeIf { it > 0 },
+            input.getInt(
+                NativeCollectionRequest.KEY_MAX_COMMENT_PAGES_PER_SORT,
+                NativeCollectionRequest.DEFAULT_COMMENT_PAGES_PER_SORT,
+            ),
         )
     }
 }

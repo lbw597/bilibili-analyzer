@@ -30,8 +30,12 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Divider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -75,6 +79,7 @@ import androidx.lifecycle.Observer
 import androidx.work.WorkInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -97,6 +102,7 @@ private val nativeBvidPattern = Regex("^BV[A-Za-z0-9]{1,32}$")
 private const val MAX_HISTORY_SUMMARY_REPORTS = 20
 private const val QR_POLL_INTERVAL_MILLIS = 2_000L
 private const val QR_MAX_POLL_COUNT = 300
+private val COMMENT_PAGE_BUDGET_OPTIONS = listOf(20, 50, 100)
 
 private fun createQrBitmap(contents: String): Bitmap {
     val matrix = QRCodeWriter().encode(contents, BarcodeFormat.QR_CODE, 640, 640)
@@ -151,8 +157,10 @@ fun NativeDashboard(activity: ComponentActivity) {
     var qrChallenge by remember { mutableStateOf<com.lbw597.bilibilianalyzer.data.remote.BilibiliQrChallenge?>(null) }
     var qrBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var qrStatus by remember { mutableStateOf("") }
+    var showWebLogin by remember { mutableStateOf(false) }
     var aidOrBvid by remember { mutableStateOf("") }
     var maxVideos by remember { mutableStateOf("5") }
+    var maxCommentPagesPerSort by remember { mutableStateOf(20) }
     var mode by remember { mutableStateOf(NativeCollectionMode.MAXIMIZED) }
     var exportBytes by remember { mutableStateOf<ByteArray?>(null) }
     val jobPreferences = remember { context.getSharedPreferences("native_collection", android.content.Context.MODE_PRIVATE) }
@@ -387,6 +395,7 @@ fun NativeDashboard(activity: ComponentActivity) {
             aidOrBvid = aidOrBvid,
             maxVideos = maxVideos,
             mode = mode,
+            maxCommentPagesPerSort = maxCommentPagesPerSort,
             activeWorkId = activeWorkId,
             historySummaries = historyNavigation.summaries,
             onSessionChanged = { session = it },
@@ -427,6 +436,10 @@ fun NativeDashboard(activity: ComponentActivity) {
                     qrAttempt++
                 }
             },
+            onStartWebLogin = {
+                if (!busy) showWebLogin = true
+            },
+            onCommentPagesPerSortChanged = { maxCommentPagesPerSort = it },
             onFetchSeries = {
                 scope.launch {
                     operationBusy = true
@@ -509,6 +522,7 @@ fun NativeDashboard(activity: ComponentActivity) {
                         maxVideos = requested,
                         strategy = NativeCommentStrategy.valueOf(mode.name),
                         directAid = directAid,
+                        maxCommentPagesPerSort = maxCommentPagesPerSort,
                     )
                     activeWorkId = id.toString()
                     jobPreferences.edit().putString("active_work_id", id.toString()).apply()
@@ -598,6 +612,49 @@ fun NativeDashboard(activity: ComponentActivity) {
             },
         )
     }
+
+    if (showWebLogin) {
+        BilibiliPassportLoginDialog(
+            onDismissRequest = { showWebLogin = false },
+            onVerifySession = { candidate ->
+                operationBusy = true
+                var credentialSaved = false
+                try {
+                    withContext(Dispatchers.IO) { credentials.save(candidate) }
+                    credentialSaved = true
+                    val checked = withContext(Dispatchers.IO) { createBilibiliApi(candidate).checkLogin() }
+                    if (checked == BilibiliLoginStatus.LOGGED_IN) {
+                        session = candidate
+                        loginStatus = "网页登录成功，登录状态已通过 B 站验证"
+                        showWebLogin = false
+                        PassportLoginVerification.VERIFIED
+                    } else {
+                        withContext(Dispatchers.IO) { credentials.clear() }
+                        session = ""
+                        loginStatus = loginLabel(checked)
+                        PassportLoginVerification.REJECTED
+                    }
+                } catch (error: Throwable) {
+                    if (error is CancellationException) {
+                        if (credentialSaved) {
+                            withContext(NonCancellable + Dispatchers.IO) { runCatching { credentials.clear() } }
+                            session = ""
+                        }
+                        throw error
+                    }
+                    if (credentialSaved) session = candidate
+                    loginStatus = if (credentialSaved) {
+                        "会话已加密保存，但在线验证失败：" + safeFailure(error)
+                    } else {
+                        "无法安全保存网页登录会话：" + safeFailure(error)
+                    }
+                    if (credentialSaved) PassportLoginVerification.UNAVAILABLE else PassportLoginVerification.SAVE_FAILED
+                } finally {
+                    operationBusy = false
+                }
+            },
+        )
+    }
 }
 
 @Composable
@@ -617,6 +674,7 @@ private fun NativeHome(
     aidOrBvid: String,
     maxVideos: String,
     mode: NativeCollectionMode,
+    maxCommentPagesPerSort: Int,
     activeWorkId: String?,
     onSessionChanged: (String) -> Unit,
     onHistorySearchChanged: (String) -> Unit,
@@ -625,6 +683,8 @@ private fun NativeHome(
     onClearSession: () -> Unit,
     onCheckLogin: () -> Unit,
     onStartQrLogin: () -> Unit,
+    onStartWebLogin: () -> Unit,
+    onCommentPagesPerSortChanged: (Int) -> Unit,
     onFetchSeries: () -> Unit,
     onSelectSeries: (WeeklySeries) -> Unit,
     onAidOrBvidChanged: (String) -> Unit,
@@ -638,30 +698,25 @@ private fun NativeHome(
     onDeleteHistory: (StoredMobileReport) -> Unit,
     onImport: () -> Unit,
 ) {
+    var advancedLoginSettingsOpen by remember { mutableStateOf(false) }
     LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
         item {
             Text("B站每周必看分析器", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
             Text("Android 原生采集、分析、报告库")
-            OutlinedTextField(
-                value = session,
-                onValueChange = onSessionChanged,
-                label = { Text("B站 SESSDATA") },
-                visualTransformation = PasswordVisualTransformation(),
-                singleLine = true,
-                enabled = !busy,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = onSaveSession, enabled = !busy) { Text("加密保存") }
-                Button(onClick = onClearSession, enabled = !busy) { Text("退出") }
-                Button(onClick = onCheckLogin, enabled = !busy) { Text("检查登录") }
-            }
             Button(
-                onClick = onStartQrLogin,
+                onClick = onStartWebLogin,
                 enabled = !busy,
                 modifier = Modifier.fillMaxWidth(),
-            ) { Text("扫码登录", maxLines = 1) }
-            Text(loginStatus)
+            ) { Text("网页登录", maxLines = 1) }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = onStartQrLogin, enabled = !busy, modifier = Modifier.weight(1f)) {
+                    Text("扫码登录（备用）", maxLines = 1)
+                }
+                TextButton(onClick = { advancedLoginSettingsOpen = true }, enabled = !busy) {
+                    Text("高级设置")
+                }
+            }
+            Text(loginStatus, style = MaterialTheme.typography.bodyMedium)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = onFetchSeries, enabled = !busy) { Text("读取每周必看") }
                 Button(onClick = onImport, enabled = !busy) { Text("导入报告 JSON") }
@@ -703,6 +758,32 @@ private fun NativeHome(
                         }
                     }
                 }
+                Text("每个排序最多评论页数", style = MaterialTheme.typography.titleSmall)
+                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                    COMMENT_PAGE_BUDGET_OPTIONS.forEachIndexed { index, pageCount ->
+                        SegmentedButton(
+                            selected = maxCommentPagesPerSort == pageCount,
+                            onClick = { onCommentPagesPerSortChanged(pageCount) },
+                            shape = SegmentedButtonDefaults.itemShape(index, COMMENT_PAGE_BUDGET_OPTIONS.size),
+                            enabled = !busy && mode != NativeCollectionMode.FULL,
+                        ) { Text("${pageCount}页") }
+                    }
+                }
+                Text(
+                    if (mode == NativeCollectionMode.FULL) {
+                        "完整采集会忽略页数档设置。"
+                    } else if (maxCommentPagesPerSort == 20) {
+                        if (mode == NativeCollectionMode.TIME) {
+                            "20页/每排序属于部分采样；TIME 单排序约需 1.3 分钟/视频（当前限速等待估算，不含网络 RTT）。"
+                        } else {
+                            "20页/每排序属于部分采样；MAXIMIZED 两排序约需 2.5 分钟/视频（当前限速等待估算，不含网络 RTT）。"
+                        }
+                    } else {
+                        "每个排序最多采样 ${maxCommentPagesPerSort} 页；降低页数会缩短任务，但报告只覆盖采样范围。"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 OutlinedTextField(value = maxVideos, onValueChange = onMaxVideosChanged,
                     label = { Text("最多视频数（1–200）") }, enabled = !busy, singleLine = true)
                 if (mode == NativeCollectionMode.FULL) {
@@ -776,6 +857,36 @@ private fun NativeHome(
                 }
             }
         }
+    }
+    if (advancedLoginSettingsOpen) {
+        AlertDialog(
+            onDismissRequest = { advancedLoginSettingsOpen = false },
+            title = { Text("高级登录设置") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("平时使用网页登录或备用扫码；SESSDATA 仅在已有 Cookie 时手动设置。")
+                    OutlinedTextField(
+                        value = session,
+                        onValueChange = onSessionChanged,
+                        label = { Text("B 站 SESSDATA") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    TextButton(onClick = onCheckLogin, enabled = !busy) { Text("检查登录状态") }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = onSaveSession, enabled = !busy) { Text("加密保存") }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = onClearSession, enabled = !busy) { Text("清除本机登录") }
+                    TextButton(onClick = { advancedLoginSettingsOpen = false }) { Text("关闭") }
+                }
+            },
+        )
     }
 }
 

@@ -85,6 +85,32 @@ class CollectorCoreTest {
     }
 
     @Test
+    fun maximizedPageBudgetIsAppliedIndependentlyToBothSequentialSortModes() = runBlocking {
+        var callCount = 0
+        val source = CommentPageSource { _, _, sortMode, cursor ->
+            callCount++
+            CommentPage(
+                replies = listOf(comment(rpid = sortMode.toLong() * 1_000 + callCount)),
+                reportedTotal = 10_000,
+                cursor = CommentCursor(
+                    next = (cursor ?: 0L) + 1,
+                    isEnd = false,
+                    isBegin = cursor == null,
+                    allCount = 10_000,
+                ),
+            )
+        }
+
+        val result = CommentPager(source).collectMaximized(oid = 42, maxPagesPerMode = 20)
+
+        assertEquals(40, callCount)
+        assertEquals(listOf(20, 20), result.modeStats.map { it.pagesFetched })
+        assertEquals(listOf(2, 3), result.modeStats.map { it.sortMode })
+        assertEquals(CollectionIncompleteReason.PAGE_LIMIT_REACHED, result.modeStats[0].incompleteReason)
+        assertEquals(CollectionCompleteness.PARTIAL, result.completeness)
+    }
+
+    @Test
     fun timeSampleAndPageLimitNeverClaimComplete() = runBlocking {
         val first = CommentPage(
             replies = listOf(comment(1)),

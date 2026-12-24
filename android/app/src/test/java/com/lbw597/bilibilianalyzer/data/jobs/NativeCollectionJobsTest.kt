@@ -21,6 +21,7 @@ import com.lbw597.bilibilianalyzer.data.remote.BilibiliApi
 import com.lbw597.bilibilianalyzer.data.remote.BilibiliApiTransport
 import com.lbw597.bilibilianalyzer.data.remote.BilibiliHttpResponse
 import com.lbw597.bilibilianalyzer.data.store.MobileReportStore
+import androidx.work.Data
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -35,6 +36,61 @@ import java.nio.file.Files
 import java.util.UUID
 
 class NativeCollectionJobsTest {
+    @Test
+    fun requestBudgetIsOptionalValidatedAndWorkerInputDefaultsLegacyRequestsToOneHundred() {
+        val defaultRequest = NativeCollectionRequest(389, 1, NativeCommentStrategy.TIME)
+        assertEquals(100, defaultRequest.maxCommentPagesPerSort)
+        listOf(20, 50, 100).forEach { budget ->
+            assertEquals(budget, NativeCollectionRequest(389, 1, NativeCommentStrategy.TIME,
+                maxCommentPagesPerSort = budget).maxCommentPagesPerSort)
+        }
+        assertThrows(InvalidCollectionRequestException::class.java) {
+            NativeCollectionRequest(389, 1, NativeCommentStrategy.TIME, maxCommentPagesPerSort = 25)
+        }
+
+        fun legacyOrBudgetedInput(budget: Int? = null) = Data.Builder()
+            .putLong(NativeCollectionRequest.KEY_SERIES_NUMBER, Long.MIN_VALUE)
+            .putInt(NativeCollectionRequest.KEY_MAX_VIDEOS, 1)
+            .putString(NativeCollectionRequest.KEY_STRATEGY, NativeCommentStrategy.TIME.code)
+            .putLong(NativeCollectionRequest.KEY_DIRECT_AID, 8L)
+            .apply {
+                if (budget != null) putInt(NativeCollectionRequest.KEY_MAX_COMMENT_PAGES_PER_SORT, budget)
+            }.build()
+
+        assertEquals(100, NativeCollectionJobs.requestFrom(legacyOrBudgetedInput()).maxCommentPagesPerSort)
+        assertEquals(50, NativeCollectionJobs.requestFrom(legacyOrBudgetedInput(50)).maxCommentPagesPerSort)
+    }
+
+    @Test
+    fun budgetIsForwardedToBackendAndIncludedInCheckpointFingerprint() = runBlocking {
+        val backend = FakeBackend()
+        NativeCollectionRunner(backend) { "budget-key" }
+            .run(NativeCollectionRequest(389, 3, NativeCommentStrategy.MAXIMIZED,
+                maxCommentPagesPerSort = 50))
+        assertEquals(listOf(50, 50, 50), backend.receivedCommentPageBudgets)
+
+        val video = WeeklyVideo(8, "BV18", 8, "synthetic", "synthetic", 9,
+            100, 0, 0, 0, 0, 0, 0, 120, "", 0)
+        val base = NativeCollectionRequest(389, 1, NativeCommentStrategy.TIME, maxCommentPagesPerSort = 20)
+        val otherBudget = base.copy(maxCommentPagesPerSort = 50)
+        assertTrue(nativeCollectionFingerprint(base, listOf(video)) !=
+            nativeCollectionFingerprint(otherBudget, listOf(video)))
+        assertEquals(
+            nativeCollectionFingerprint(NativeCollectionRequest(389, 1, NativeCommentStrategy.TIME), listOf(video)),
+            nativeCollectionFingerprint(NativeCollectionRequest(389, 1, NativeCommentStrategy.TIME,
+                maxCommentPagesPerSort = 100), listOf(video)),
+        )
+    }
+
+    @Test
+    fun onlyTimeAndMaximizedStrategiesApplyBudgetAndFullIgnoresIt() {
+        listOf(20, 50, 100).forEach { budget ->
+            assertEquals(budget, commentPageBudgetForStrategy(NativeCommentStrategy.TIME, budget))
+            assertEquals(budget, commentPageBudgetForStrategy(NativeCommentStrategy.MAXIMIZED, budget))
+            assertNull(commentPageBudgetForStrategy(NativeCommentStrategy.FULL, budget))
+        }
+    }
+
     @Test
     fun validatesExclusiveDirectVideoAndSeriesInputs() {
         assertThrows(InvalidCollectionRequestException::class.java) {
@@ -499,12 +555,22 @@ class NativeCollectionJobsTest {
         private val collectionError: Exception? = null,
     ) : NativeCollectionBackend {
         var seriesCalls = 0
+        val receivedCommentPageBudgets = mutableListOf<Int>()
         val directRequests = mutableListOf<Long>()
         val collected = mutableListOf<Long>()
         override suspend fun latestSeries(): WeeklySeries? { seriesCalls++; return WeeklySeries(389, "合成期", "") }
         override suspend fun seriesInfo(number: Long): WeeklySeries? { seriesCalls++; return WeeklySeries(number, "合成期", "") }
         override suspend fun listVideos(number: Long): List<WeeklyVideo> = listOf(video(1), video(2), video(3))
         override suspend fun videoByAid(aid: Long): WeeklyVideo { directRequests += aid; return video(aid) }
+        override suspend fun collectVideo(
+            video: WeeklyVideo,
+            strategy: NativeCommentStrategy,
+            maxCommentPagesPerSort: Int,
+            onStage: suspend (String) -> Unit,
+        ): CollectedVideoAnalysis {
+            receivedCommentPageBudgets += maxCommentPagesPerSort
+            return collectVideo(video, strategy, onStage)
+        }
         override suspend fun collectVideo(video: WeeklyVideo, strategy: NativeCommentStrategy, onStage: suspend (String) -> Unit): CollectedVideoAnalysis {
             collected += video.aid
             if (video.aid == failAid) throw IOException("unexposed transport failure")
