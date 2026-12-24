@@ -1,6 +1,7 @@
 package com.lbw597.bilibilianalyzer.data.jobs
 
 import com.lbw597.bilibilianalyzer.MobileReport
+import com.lbw597.bilibilianalyzer.MobileReportEncoder
 import com.lbw597.bilibilianalyzer.data.analytics.CollectedVideoAnalysis
 import com.lbw597.bilibilianalyzer.data.analytics.VideoAnalyzer
 import com.lbw597.bilibilianalyzer.data.collector.CommentCollectionResult
@@ -19,9 +20,11 @@ import com.lbw597.bilibilianalyzer.data.remote.WeeklyVideo
 import com.lbw597.bilibilianalyzer.data.remote.BilibiliApi
 import com.lbw597.bilibilianalyzer.data.remote.BilibiliApiTransport
 import com.lbw597.bilibilianalyzer.data.remote.BilibiliHttpResponse
+import com.lbw597.bilibilianalyzer.data.store.MobileReportStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
@@ -109,6 +112,129 @@ class NativeCollectionJobsTest {
         assertEquals("complete", second.report.collectorStatus)
         assertEquals(listOf(2L, 3L), secondBackend.collected)
         assertNull(checkpoints.current)
+    }
+
+    @Test
+    fun savedCompleteReportCanBeReplayedAfterProcessDeathBeforeRunnerClearsCheckpoint() = runBlocking {
+        val workId = UUID.randomUUID()
+        val temp = Files.createTempDirectory("complete-report-before-clear-test").toFile()
+        try {
+            val checkpointDirectory = temp.resolve("checkpoints")
+            val checkpointStore = FileNativeCollectionCheckpointStore(checkpointDirectory)
+            val reportStore = MobileReportStore(temp.resolve("reports"))
+            var simulateProcessDeath = true
+            val sink = NativeCollectionReportSink { report ->
+                val stored = reportStore.save(MobileReportEncoder.encode(report))
+                if (simulateProcessDeath) {
+                    simulateProcessDeath = false
+                    throw AssertionError("simulated process death after durable report save")
+                }
+                stored.storageKey
+            }
+            val request = NativeCollectionRequest(389, 3, NativeCommentStrategy.TIME)
+            val firstBackend = FakeBackend()
+
+            assertThrows(AssertionError::class.java) {
+                runBlocking {
+                    NativeCollectionRunner(firstBackend, checkpointStore, workId, sink = sink).run(request)
+                }
+            }
+
+            val firstStored = reportStore.list().single()
+            val firstBytes = MobileReportEncoder.encode(reportStore.load(firstStored.storageKey))
+            assertEquals(completedReportId(workId), firstStored.reportId)
+            assertTrue(checkpointDirectory.resolve("$workId.checkpoint.tsv").isFile)
+
+            val retryBackend = FakeBackend()
+            val retried = NativeCollectionRunner(retryBackend, FileNativeCollectionCheckpointStore(checkpointDirectory), workId, sink = sink)
+                .run(request)
+
+            assertNull(retried.failure)
+            assertEquals(listOf(1L, 2L, 3L), firstBackend.collected)
+            assertTrue(retryBackend.collected.isEmpty())
+            assertEquals(1, reportStore.list().size)
+            assertEquals(firstStored.storageKey, retried.reportStorageKey)
+            assertEquals(completedReportId(workId), retried.report.reportId)
+            assertEquals("android-work-run-$workId", retried.report.sourceRunId)
+            assertArrayEquals(firstBytes, MobileReportEncoder.encode(retried.report))
+        } finally {
+            temp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun completedReportLookupBuildsWorkerSuccessAfterRunnerClearedCheckpoint() = runBlocking {
+        val workId = UUID.randomUUID()
+        val temp = Files.createTempDirectory("complete-report-before-worker-success-test").toFile()
+        try {
+            val checkpointDirectory = temp.resolve("checkpoints")
+            val reportStore = MobileReportStore(temp.resolve("reports"))
+            val checkpointStore = FileNativeCollectionCheckpointStore(checkpointDirectory)
+            val result = NativeCollectionRunner(
+                backend = FakeBackend(),
+                checkpointStore = checkpointStore,
+                workId = workId,
+                sink = { report -> reportStore.save(MobileReportEncoder.encode(report)).storageKey },
+            ).run(NativeCollectionRequest(389, 3, NativeCommentStrategy.TIME))
+
+            assertNull(result.failure)
+            assertFalse(checkpointDirectory.resolve("$workId.checkpoint.tsv").exists())
+
+            // This is the Worker-start path after the Runner committed its report and cleared
+            // the checkpoint, but before WorkManager persisted Result.success.
+            val restored = reportStore.findCompletedCollection(
+                completedReportId(workId),
+                "android-work-run-$workId",
+            )
+            assertTrue(restored != null)
+            val output = completedReportSuccessData(restored!!.report, restored.metadata.storageKey)
+            assertEquals(restored.metadata.storageKey, output.getString(NativeCollectionJobs.OUTPUT_REPORT_STORAGE_KEY))
+            assertEquals(3, output.getInt(NativeCollectionJobs.PROGRESS_COMPLETED, -1))
+            assertEquals(3, output.getInt(NativeCollectionJobs.PROGRESS_PLANNED, -1))
+            assertFalse(output.getBoolean(NativeCollectionJobs.OUTPUT_RETRYABLE, true))
+        } finally {
+            temp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun emptySuccessfulCollectionUsesStableUnknownReportForWorkerResume() = runBlocking {
+        val workId = UUID.randomUUID()
+        val temp = Files.createTempDirectory("empty-complete-report-resume-test").toFile()
+        try {
+            val reportStore = MobileReportStore(temp.resolve("reports"))
+            val emptyBackend = object : NativeCollectionBackend {
+                override suspend fun latestSeries(): com.lbw597.bilibilianalyzer.data.remote.WeeklySeries? = null
+                override suspend fun seriesInfo(number: Long): com.lbw597.bilibilianalyzer.data.remote.WeeklySeries? = null
+                override suspend fun listVideos(number: Long) = emptyList<com.lbw597.bilibilianalyzer.data.remote.WeeklyVideo>()
+                override suspend fun videoByAid(aid: Long): com.lbw597.bilibilianalyzer.data.remote.WeeklyVideo =
+                    throw AssertionError("direct aid is not used")
+                override suspend fun collectVideo(
+                    video: com.lbw597.bilibilianalyzer.data.remote.WeeklyVideo,
+                    strategy: NativeCommentStrategy,
+                    onStage: suspend (String) -> Unit,
+                ): CollectedVideoAnalysis = throw AssertionError("empty collection must not fetch a video")
+            }
+            val result = NativeCollectionRunner(
+                backend = emptyBackend,
+                workId = workId,
+                sink = { report -> reportStore.save(MobileReportEncoder.encode(report)).storageKey },
+            ).run(NativeCollectionRequest(389, 3, NativeCommentStrategy.TIME))
+
+            assertNull(result.failure)
+            assertEquals("unknown", result.report.collectorStatus)
+            assertEquals(completedReportId(workId), result.report.reportId)
+            val restored = reportStore.findCompletedCollection(
+                completedReportId(workId),
+                "android-work-run-$workId",
+            )
+            assertTrue(restored != null)
+            val output = completedReportSuccessData(restored!!.report, restored.metadata.storageKey)
+            assertEquals(0, output.getInt(NativeCollectionJobs.PROGRESS_COMPLETED, -1))
+            assertEquals(0, output.getInt(NativeCollectionJobs.PROGRESS_PLANNED, -1))
+        } finally {
+            temp.deleteRecursively()
+        }
     }
 
     @Test

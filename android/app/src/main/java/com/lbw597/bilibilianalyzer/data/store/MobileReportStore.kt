@@ -34,6 +34,11 @@ data class StoredMobileReport(
     val summary: ReportSummary,
 )
 
+internal data class StoredCompletedCollectionReport(
+    val metadata: StoredMobileReport,
+    val report: MobileReport,
+)
+
 class MobileReportConflictException(message: String) : IllegalStateException(message)
 class MobileReportStoreException(message: String, cause: Throwable? = null) : IllegalStateException(message, cause)
 
@@ -94,6 +99,18 @@ class MobileReportStore(private val privateDirectory: File) {
             ?: throw NoSuchElementException("Stored report does not exist")
         MobileReportDecoder.decode(readPayload(entry))
     }
+
+    /** Finds a completed collection written by the specified Work UUID. */
+    internal fun findCompletedCollection(reportId: String, sourceRunId: String): StoredCompletedCollectionReport? =
+        withStoreLock {
+            val entry = readIndex().firstOrNull { it.reportId == reportId } ?: return@withStoreLock null
+            if (entry.collectorStatus !in setOf("complete", "unknown")) return@withStoreLock null
+            val report = MobileReportDecoder.decode(readPayload(entry))
+            if (report.reportId != reportId || report.sourceRunId != sourceRunId ||
+                report.collectorStatus !in setOf("complete", "unknown")
+            ) return@withStoreLock null
+            StoredCompletedCollectionReport(entry, report)
+        }
 
     /** Removes the manifest row atomically, then deletes the unreferenced private payload. */
     fun delete(storageKey: String): Boolean = withStoreLock {

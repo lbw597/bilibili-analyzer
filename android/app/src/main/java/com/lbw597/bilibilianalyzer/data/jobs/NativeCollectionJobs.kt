@@ -301,9 +301,20 @@ class NativeCollectionRunner(
                         videos.size,
                         completedCount,
                     )
-                    resumedReport = partial
+                    // The terminal checkpoint is the durable source of truth if the process
+                    // stops after the report sink commits but before WorkManager records success.
+                    // Give that complete snapshot a Work-scoped ID so its replay is byte-identical.
+                    val checkpointReport = if (workId != null && completedCount == videos.size) {
+                        partial.copy(
+                            reportId = completedReportId(workId),
+                            sourceRunId = completedReportRunId(workId),
+                        )
+                    } else {
+                        partial
+                    }
+                    resumedReport = checkpointReport
                     if (workId != null && fingerprint != null) {
-                        checkpointStore.save(workId, NativeCollectionCheckpoint(fingerprint!!, completedAids.toSet(), partial))
+                        checkpointStore.save(workId, NativeCollectionCheckpoint(fingerprint!!, completedAids.toSet(), checkpointReport))
                     }
                 } catch (cancelled: CancellationException) {
                     cancellation = cancelled
@@ -321,13 +332,31 @@ class NativeCollectionRunner(
             failure = classify(error)
         }
 
-        val report = mergeCollectionReports(
-            resumedReport,
-            if (completed.isEmpty()) null else NativeReportFactory.build(series, completed, completed.size, completed.size),
-            series,
-            videos.size,
-            completedCount,
-        )
+        val assembledReport = if (workId != null && failure == null && videos.isNotEmpty() &&
+            completedCount == videos.size && resumedReport != null
+        ) {
+            // Reuse the exact terminal checkpoint metadata (report ID, source run ID, and
+            // exported timestamp). A retry after sink persistence then serializes the same JSON.
+            resumedReport!!
+        } else {
+            mergeCollectionReports(
+                resumedReport,
+                if (completed.isEmpty()) null else NativeReportFactory.build(series, completed, completed.size, completed.size),
+                series,
+                videos.size,
+                completedCount,
+            )
+        }
+        val report = if (workId != null && failure == null && completedCount == videos.size) {
+            // Empty successful collections have no per-video checkpoint, so assign their stable
+            // identity here; non-empty collections already carry it from the terminal checkpoint.
+            assembledReport.copy(
+                reportId = completedReportId(workId),
+                sourceRunId = completedReportRunId(workId),
+            )
+        } else {
+            assembledReport
+        }
         val storageKey = if (!shouldPersistReport(failure, completedCount, videos.size)) {
             null
         } else try { sink.save(report) } catch (_: Exception) {
@@ -363,6 +392,10 @@ class NativeCollectionRunner(
         else -> NativeCollectionFailure.UNKNOWN
     }
 }
+
+internal fun completedReportId(workId: UUID): String = "android-work-" + workId
+
+private fun completedReportRunId(workId: UUID): String = "android-work-run-" + workId
 
 private fun mergeCollectionReports(
     existing: MobileReport?,
@@ -602,6 +635,17 @@ internal fun clearExplicitCancellationCheckpoints(
     return true
 }
 
+internal fun completedReportSuccessData(report: MobileReport, storageKey: String): Data {
+    val completed = report.completedVideos?.coerceIn(0, Int.MAX_VALUE.toLong())?.toInt() ?: report.videos.size
+    val planned = report.plannedVideos?.coerceIn(0, Int.MAX_VALUE.toLong())?.toInt() ?: report.videos.size
+    return Data.Builder()
+        .putInt(NativeCollectionJobs.PROGRESS_COMPLETED, completed)
+        .putInt(NativeCollectionJobs.PROGRESS_PLANNED, planned)
+        .putBoolean(NativeCollectionJobs.OUTPUT_RETRYABLE, false)
+        .putString(NativeCollectionJobs.OUTPUT_REPORT_STORAGE_KEY, storageKey)
+        .build()
+}
+
 class NativeCollectionWorker(context: Context, private val workerParameters: androidx.work.WorkerParameters) : CoroutineWorker(context, workerParameters) {
     override suspend fun doWork(): Result {
         val segmentCheckpointStore = FileDanmakuSegmentCheckpointStore(
@@ -618,6 +662,31 @@ class NativeCollectionWorker(context: Context, private val workerParameters: and
             runCatching { checkpointStore.clear(workerParameters.id) }
             commentCheckpointStore.clear(workerParameters.id)
             return Result.failure(workDataOf(NativeCollectionJobs.OUTPUT_FAILURE to NativeCollectionFailure.INVALID_REQUEST.name))
+        }
+        if (clearExplicitCancellationCheckpoints(segmentCheckpointStore, checkpointStore, workerParameters.id, commentCheckpointStore)) {
+            return Result.failure(workDataOf(NativeCollectionJobs.OUTPUT_FAILURE to NativeCollectionFailure.CANCELLED.name))
+        }
+        val store = MobileReportStore(File(applicationContext.filesDir, "mobile-reports"))
+        val completedCollection = try {
+            store.findCompletedCollection(
+                completedReportId(workerParameters.id),
+                completedReportRunId(workerParameters.id),
+            )
+        } catch (_: Exception) {
+            // This is a read-only recovery probe. Keep every collection checkpoint if the report
+            // store cannot be read, so a storage hiccup does not discard collected progress.
+            return Result.failure(workDataOf(NativeCollectionJobs.OUTPUT_FAILURE to NativeCollectionFailure.STORAGE.name))
+        }
+        if (completedCollection != null) {
+            if (clearExplicitCancellationCheckpoints(segmentCheckpointStore, checkpointStore, workerParameters.id, commentCheckpointStore)) {
+                return Result.failure(workDataOf(NativeCollectionJobs.OUTPUT_FAILURE to NativeCollectionFailure.CANCELLED.name))
+            }
+            runCatching { segmentCheckpointStore.clear(workerParameters.id) }
+            runCatching { checkpointStore.clear(workerParameters.id) }
+            runCatching { commentCheckpointStore.clear(workerParameters.id) }
+            return Result.success(
+                completedReportSuccessData(completedCollection.report, completedCollection.metadata.storageKey),
+            )
         }
         try {
             setForeground(foregroundInfo(NativeCollectionProgress(0, request.maxVideos, 0, "starting")))
@@ -638,7 +707,6 @@ class NativeCollectionWorker(context: Context, private val workerParameters: and
             commentCheckpointStore.clear(workerParameters.id)
             return Result.failure(workDataOf(NativeCollectionJobs.OUTPUT_FAILURE to NativeCollectionFailure.AUTHENTICATION.name))
         }
-        val store = MobileReportStore(File(applicationContext.filesDir, "mobile-reports"))
         val runner = NativeCollectionRunner(
             backend = BilibiliNativeCollectionBackend(
                 api = BilibiliApi(credential),

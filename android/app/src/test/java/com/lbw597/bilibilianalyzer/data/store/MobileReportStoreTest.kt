@@ -52,6 +52,40 @@ class MobileReportStoreTest {
     }
 
     @Test
+    fun completedCollectionLookupLoadsOnlyMatchingValidatedTerminalReports() {
+        val directory = temporaryFolder.newFolder("completed-work-lookup")
+        val store = MobileReportStore(directory)
+        val workId = java.util.UUID.randomUUID()
+        val reportId = "android-work-$workId"
+        val sourceRunId = "android-work-run-$workId"
+        val partial = reportJson()
+            .toString(Charsets.UTF_8)
+            .replace("synthetic-report-101-v1", reportId)
+            .replace("synthetic-run-101", sourceRunId)
+            .replace("\"collector_status\":\"complete\"", "\"collector_status\":\"partial\"")
+            .toByteArray(Charsets.UTF_8)
+        store.save(partial)
+        assertEquals(null, store.findCompletedCollection(reportId, sourceRunId))
+
+        val completeWorkId = java.util.UUID.randomUUID()
+        val completeId = "android-work-$completeWorkId"
+        val completeRunId = "android-work-run-$completeWorkId"
+        val complete = reportJson()
+            .toString(Charsets.UTF_8)
+            .replace("synthetic-report-101-v1", completeId)
+            .replace("synthetic-run-101", completeRunId)
+            .toByteArray(Charsets.UTF_8)
+        val metadata = store.save(complete)
+
+        val restored = store.findCompletedCollection(completeId, completeRunId)
+        assertEquals(metadata, restored?.metadata)
+        assertEquals(completeId, restored?.report?.reportId)
+        assertEquals(completeRunId, restored?.report?.sourceRunId)
+        assertEquals("complete", restored?.report?.collectorStatus)
+        assertEquals(null, store.findCompletedCollection(completeId, "different-work"))
+    }
+
+    @Test
     fun rejectsOversizeAndInvalidInputWithoutWritingPayloadOrIndex() {
         val directory = temporaryFolder.newFolder("rejected")
         val store = MobileReportStore(directory)
