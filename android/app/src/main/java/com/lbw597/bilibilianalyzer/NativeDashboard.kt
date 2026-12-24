@@ -14,12 +14,15 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -28,14 +31,23 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Divider
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -46,12 +58,15 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.Color as ComposeColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
 import com.lbw597.bilibilianalyzer.data.remote.BilibiliApi
 import com.lbw597.bilibilianalyzer.data.remote.BilibiliApiException
 import com.lbw597.bilibilianalyzer.data.remote.BilibiliLoginStatus
@@ -123,13 +138,30 @@ private fun latestHistoryRows(history: List<StoredMobileReport>): List<StoredMob
 class NativeActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = true
+            isAppearanceLightNavigationBars = true
+        }
         setContent {
-            MaterialTheme {
+            MaterialTheme(colorScheme = BilibiliAnalyzerColors) {
                 Surface(Modifier.fillMaxSize()) { NativeDashboard(this) }
             }
         }
     }
 }
+
+private val BilibiliAnalyzerColors = lightColorScheme(
+    primary = ComposeColor(0xFFC12F53),
+    onPrimary = ComposeColor.White,
+    primaryContainer = ComposeColor(0xFFFFDCE5),
+    onPrimaryContainer = ComposeColor(0xFF49111F),
+    secondary = ComposeColor(0xFF51616B),
+    onSecondary = ComposeColor.White,
+    background = ComposeColor(0xFFFFFBFC),
+    surface = ComposeColor(0xFFFFFBFC),
+    surfaceVariant = ComposeColor(0xFFF3E9EC),
+    onSurfaceVariant = ComposeColor(0xFF51454A),
+)
 
 /** Native collection, encrypted session setup, persistent report history and offline report viewer. */
 @Composable
@@ -408,9 +440,40 @@ fun NativeDashboard(activity: ComponentActivity) {
             onSaveSession = {
                 scope.launch {
                     operationBusy = true
-                    val result = withContext(Dispatchers.IO) { runCatching { credentials.save(session) } }
-                    operationBusy = false
-                    loginStatus = if (result.isSuccess) "SESSDATA 已加密保存" else "SESSDATA 无效或保存失败"
+                    try {
+                        val saved = withContext(Dispatchers.IO) { runCatching { credentials.save(session) } }
+                        if (saved.isFailure) {
+                            loginStatus = "SESSDATA 无效或加密保存失败"
+                            return@launch
+                        }
+                        val checked = withContext(Dispatchers.IO) {
+                            runCatching { createBilibiliApi(session).checkLogin() }
+                        }
+                        checked.fold(
+                            onSuccess = { result ->
+                                when (result) {
+                                    BilibiliLoginStatus.LOGGED_IN -> loginStatus = "登录有效，SESSDATA 已加密保存"
+                                    BilibiliLoginStatus.LOGGED_OUT -> {
+                                        val cleared = withContext(Dispatchers.IO) { runCatching { credentials.clear() } }
+                                        session = ""
+                                        loginStatus = if (cleared.isSuccess) {
+                                            "SESSDATA 已失效，已清除本机凭证"
+                                        } else {
+                                            "SESSDATA 已失效，但本机凭证未能清除"
+                                        }
+                                    }
+                                    BilibiliLoginStatus.NOT_CONFIGURED -> {
+                                        loginStatus = "未检测到有效 SESSDATA，未保存登录状态"
+                                    }
+                                }
+                            },
+                            onFailure = { error ->
+                                loginStatus = "SESSDATA 已加密保存，登录状态暂时无法验证（${safeFailure(error)}）"
+                            },
+                        )
+                    } finally {
+                        operationBusy = false
+                    }
                 }
             },
             onClearSession = {
@@ -657,7 +720,11 @@ fun NativeDashboard(activity: ComponentActivity) {
     }
 }
 
+private enum class NativeHomeDestination { ANALYSIS, REPORTS }
+private enum class NativeAnalysisSource { WEEKLY, VIDEO }
+
 @Composable
+@OptIn(ExperimentalMaterial3Api::class)
 private fun NativeHome(
     busy: Boolean,
     status: String?,
@@ -698,193 +765,454 @@ private fun NativeHome(
     onDeleteHistory: (StoredMobileReport) -> Unit,
     onImport: () -> Unit,
 ) {
+    var destination by remember { mutableStateOf(NativeHomeDestination.ANALYSIS) }
+    var source by remember { mutableStateOf(NativeAnalysisSource.WEEKLY) }
+    var settingsExpanded by remember { mutableStateOf(false) }
     var advancedLoginSettingsOpen by remember { mutableStateOf(false) }
-    LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-        item {
-            Text("B站每周必看分析器", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-            Text("Android 原生采集、分析、报告库")
-            Button(
-                onClick = onStartWebLogin,
-                enabled = !busy,
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text("网页登录", maxLines = 1) }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = onStartQrLogin, enabled = !busy, modifier = Modifier.weight(1f)) {
-                    Text("扫码登录（备用）", maxLines = 1)
-                }
-                TextButton(onClick = { advancedLoginSettingsOpen = true }, enabled = !busy) {
-                    Text("高级设置")
-                }
+    var seriesPickerOpen by remember { mutableStateOf(false) }
+    var deleteTarget by remember { mutableStateOf<StoredMobileReport?>(null) }
+    var expandedHistoryMenu by remember { mutableStateOf<String?>(null) }
+    val plannedVideos = maxVideos.toIntOrNull()?.coerceIn(1, 200) ?: videos.size.coerceAtLeast(1)
+
+    Scaffold(
+        modifier = Modifier.fillMaxSize(),
+        bottomBar = {
+            NavigationBar {
+                NavigationBarItem(
+                    selected = destination == NativeHomeDestination.ANALYSIS,
+                    onClick = { destination = NativeHomeDestination.ANALYSIS },
+                    icon = {},
+                    label = { Text("分析") },
+                )
+                NavigationBarItem(
+                    selected = destination == NativeHomeDestination.REPORTS,
+                    onClick = { destination = NativeHomeDestination.REPORTS },
+                    icon = {},
+                    label = { Text("报告") },
+                )
             }
-            Text(loginStatus, style = MaterialTheme.typography.bodyMedium)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = onFetchSeries, enabled = !busy) { Text("读取每周必看") }
-                Button(onClick = onImport, enabled = !busy) { Text("导入报告 JSON") }
-            }
-            OutlinedTextField(
-                value = aidOrBvid,
-                onValueChange = onAidOrBvidChanged,
-                label = { Text("指定视频 aid / BV号") },
-                singleLine = true,
-                enabled = !busy,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Button(onClick = onLoadVideo, enabled = !busy) { Text("载入指定视频") }
-            status?.let { Text(it, color = MaterialTheme.colorScheme.secondary) }
-            if (busy) CircularProgressIndicator()
-        }
-        if (series.isNotEmpty()) {
-            item { Text("选择期号", style = MaterialTheme.typography.titleMedium) }
-            items(series.take(20), key = { "series-" + it.number }) { item ->
-                Card(Modifier.fillMaxWidth().clickable { onSelectSeries(item) }) {
+        },
+    ) { scaffoldPadding ->
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(
+                start = 16.dp,
+                top = scaffoldPadding.calculateTopPadding() + 12.dp,
+                end = 16.dp,
+                bottom = scaffoldPadding.calculateBottomPadding() + 16.dp,
+            ),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item(key = "home-header") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "第 " + item.number + " 期 · " + (item.name.ifBlank { item.subject }),
-                        Modifier.padding(12.dp),
-                        fontWeight = if (item.number == selectedSeries?.number) FontWeight.Bold else FontWeight.Normal,
+                        if (destination == NativeHomeDestination.ANALYSIS) "开始分析" else "本机报告",
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text("B站每周必看与视频评论、弹幕分析", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 64.dp)
+                            .clickable(enabled = !busy) { advancedLoginSettingsOpen = true },
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(if (session.isBlank()) "账号：尚未登录" else "账号：已配置会话", fontWeight = FontWeight.SemiBold)
+                                Text(loginStatus, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            TextButton(onClick = { advancedLoginSettingsOpen = true }, enabled = !busy) {
+                                Text("管理")
+                            }
+                        }
+                    }
+                    if (activeWorkId != null || (busy && status != null)) {
+                        Card(Modifier.fillMaxWidth()) {
+                            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                    Text(if (activeWorkId != null) "分析任务进行中" else "正在处理", fontWeight = FontWeight.SemiBold)
+                                    if (activeWorkId != null) {
+                                        TextButton(onClick = onCancelCollection, modifier = Modifier.heightIn(min = 48.dp)) { Text("取消任务") }
+                                    }
+                                }
+                                if (activeWorkId != null) LinearProgressIndicator(Modifier.fillMaxWidth())
+                                status?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+                            }
+                        }
+                    } else if (busy) {
+                        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+                            Text("正在准备…")
+                        }
+                    }
+                }
+            }
+
+            if (destination == NativeHomeDestination.ANALYSIS) {
+                item(key = "analysis-source") {
+                    Card(Modifier.fillMaxWidth()) {
+                        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Text("1 · 选择分析来源", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                                SegmentedButton(
+                                    selected = source == NativeAnalysisSource.WEEKLY,
+                                    onClick = { source = NativeAnalysisSource.WEEKLY },
+                                    shape = SegmentedButtonDefaults.itemShape(0, 2),
+                                    enabled = !busy,
+                                ) { Text("每周必看") }
+                                SegmentedButton(
+                                    selected = source == NativeAnalysisSource.VIDEO,
+                                    onClick = { source = NativeAnalysisSource.VIDEO },
+                                    shape = SegmentedButtonDefaults.itemShape(1, 2),
+                                    enabled = !busy,
+                                ) { Text("指定视频") }
+                            }
+                            if (source == NativeAnalysisSource.WEEKLY) {
+                                if (series.isEmpty()) {
+                                    Text("读取最新一期榜单，再选择要分析的视频。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Button(
+                                        onClick = onFetchSeries,
+                                        enabled = !busy,
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                    ) { Text("读取每周必看") }
+                                } else {
+                                    OutlinedButton(
+                                        onClick = { seriesPickerOpen = true },
+                                        enabled = !busy,
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                    ) {
+                                        Text("${selectedSeries?.let { "第 ${it.number} 期" } ?: "选择期号"} · 更换期号")
+                                    }
+                                }
+                            } else {
+                                OutlinedTextField(
+                                    value = aidOrBvid,
+                                    onValueChange = onAidOrBvidChanged,
+                                    label = { Text("视频 aid 或 BV 号") },
+                                    singleLine = true,
+                                    enabled = !busy,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Button(
+                                    onClick = onLoadVideo,
+                                    enabled = !busy && aidOrBvid.isNotBlank(),
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                ) { Text("载入视频") }
+                            }
+                        }
+                    }
+                }
+
+                item(key = "analysis-preview") {
+                    Card(Modifier.fillMaxWidth()) {
+                        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Text("2 · 视频预览", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                                Text("${videos.size} 个", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            if (videos.isEmpty()) {
+                                Text("先读取周榜或载入指定视频，视频列表会显示在这里。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            } else {
+                                val shownVideos = videos.take(3)
+                                shownVideos.forEach { item ->
+                                    Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                                        Text(item.title, fontWeight = FontWeight.Medium, maxLines = 2)
+                                        Text("UP：${item.ownerName} · 播放 ${item.views} · 评论 ${item.replies}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
+                                if (videos.size > shownVideos.size) {
+                                    Text("其余 ${videos.size - shownVideos.size} 个视频将一并按上限采集。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                item(key = "analysis-settings") {
+                    Card(Modifier.fillMaxWidth()) {
+                        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(enabled = !busy) {
+                                    settingsExpanded = !settingsExpanded
+                                },
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text("3 · 采集设置", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                                    if (!settingsExpanded) {
+                                        val modeSummary = when (mode) {
+                                            NativeCollectionMode.TIME -> "按时间"
+                                            NativeCollectionMode.MAXIMIZED -> "综合采样"
+                                            NativeCollectionMode.FULL -> "完整采集"
+                                        }
+                                        val pageSummary = if (mode == NativeCollectionMode.FULL) {
+                                            "每视频最多 20,000 条"
+                                        } else {
+                                            "每排序 ${maxCommentPagesPerSort} 页"
+                                        }
+                                        Text("$modeSummary · $pageSummary · 最多 $maxVideos 个视频", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
+                                Text(if (settingsExpanded) "收起" else "展开", color = MaterialTheme.colorScheme.primary)
+                            }
+                            if (settingsExpanded) {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Text("采集方式", style = MaterialTheme.typography.titleSmall)
+                                    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                                        NativeCollectionMode.entries.forEachIndexed { index, candidate ->
+                                            val label = when (candidate) {
+                                                NativeCollectionMode.TIME -> "按时间"
+                                                NativeCollectionMode.MAXIMIZED -> "综合采样"
+                                                NativeCollectionMode.FULL -> "完整采集"
+                                            }
+                                            SegmentedButton(
+                                                selected = mode == candidate,
+                                                onClick = { onModeChanged(candidate) },
+                                                shape = SegmentedButtonDefaults.itemShape(index, NativeCollectionMode.entries.size),
+                                                enabled = !busy,
+                                            ) { Text(label, maxLines = 1) }
+                                        }
+                                    }
+                                    Text(
+                                        when (mode) {
+                                            NativeCollectionMode.TIME -> "按时间顺序采样单个排序；20 页约 1.3 分钟/视频，网络耗时另计。"
+                                            NativeCollectionMode.MAXIMIZED -> "综合新旧与热度排序；20 页约 2.5 分钟/视频，网络耗时另计。"
+                                            NativeCollectionMode.FULL -> "尽可能完整地采集可访问评论，耗时较长；每视频最多保留 20,000 条。"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    if (mode != NativeCollectionMode.FULL) {
+                                        Text("每个排序最多评论页数", style = MaterialTheme.typography.titleSmall)
+                                        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                                            COMMENT_PAGE_BUDGET_OPTIONS.forEachIndexed { index, pageCount ->
+                                                SegmentedButton(
+                                                    selected = maxCommentPagesPerSort == pageCount,
+                                                    onClick = { onCommentPagesPerSortChanged(pageCount) },
+                                                    shape = SegmentedButtonDefaults.itemShape(index, COMMENT_PAGE_BUDGET_OPTIONS.size),
+                                                    enabled = !busy,
+                                                ) { Text("${pageCount}页") }
+                                            }
+                                        }
+                                        Text("页数越多，采样覆盖更广、采集时间也更长；报告会注明采集范围。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    OutlinedTextField(
+                                        value = maxVideos,
+                                        onValueChange = onMaxVideosChanged,
+                                        label = { Text("最多分析视频数（1–200）") },
+                                        enabled = !busy,
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                item(key = "analysis-primary-action") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = onCollect,
+                            enabled = !busy && videos.isNotEmpty(),
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                        ) {
+                            Text(if (videos.isEmpty()) "先选择视频" else "开始分析 ${minOf(videos.size, plannedVideos)} 个视频")
+                        }
+                        if (status != null && activeWorkId == null && !busy) {
+                            Text(status, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            } else {
+                item(key = "report-actions") {
+                    Card(Modifier.fillMaxWidth()) {
+                        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("报告与历史", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                            Text("报告保存在本机，可随时打开或导入 JSON。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            OutlinedButton(
+                                onClick = onImport,
+                                enabled = !busy,
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            ) { Text("导入报告 JSON") }
+                        }
+                    }
+                }
+                item(key = "report-trends") {
+                    Text("跨期对比", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    IssueComparisonSection(historySummaries)
+                }
+                item(key = "report-history-heading") {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("报告历史 · ${history.size}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        TextButton(
+                            onClick = onToggleHistorySort,
+                            enabled = !busy,
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) { Text(if (historySortOrder == ReportHistorySortOrder.NEWEST_FIRST) "最新优先" else "最早优先") }
+                    }
+                }
+                item(key = "report-history-search") {
+                    OutlinedTextField(
+                        value = historySearch,
+                        onValueChange = onHistorySearchChanged,
+                        label = { Text("搜索期名、报告 ID 或状态") },
+                        singleLine = true,
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth(),
                     )
                 }
-            }
-        }
-        if (activeWorkId != null) {
-            item { Button(onClick = onCancelCollection) { Text("取消后台任务") } }
-        }
-        if (videos.isNotEmpty()) {
-            item {
-                Text("采集模式", style = MaterialTheme.typography.titleMedium)
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    NativeCollectionMode.entries.forEach { candidate ->
-                        Button(onClick = { onModeChanged(candidate) }, enabled = !busy) {
-                            Text(if (mode == candidate) "✓ " + candidate.wireName else candidate.wireName)
+                if (history.isEmpty()) {
+                    item(key = "report-empty") {
+                        Card(Modifier.fillMaxWidth()) {
+                            Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("还没有本机报告", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                Text("完成一次分析后，报告会自动保存到这里。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                TextButton(onClick = { destination = NativeHomeDestination.ANALYSIS }, modifier = Modifier.heightIn(min = 48.dp)) { Text("开始分析") }
+                            }
+                        }
+                    }
+                } else if (visibleHistory.isEmpty()) {
+                    item(key = "report-no-match") { Text("没有匹配的报告。", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                }
+                items(visibleHistory, key = { "report-" + it.storageKey }) { entry ->
+                    Box {
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = !busy) { onOpenHistory(entry) },
+                        ) {
+                            Column(Modifier.fillMaxWidth().padding(start = 16.dp, top = 14.dp, end = 64.dp, bottom = 14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(entry.seriesName.ifBlank { entry.reportId }, fontWeight = FontWeight.SemiBold, maxLines = 2)
+                                Text("视频 ${entry.summary.videos} · 评论 ${entry.summary.comments} · ${entry.collectorStatus}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(entry.exportedAt, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                        TextButton(
+                            onClick = { expandedHistoryMenu = entry.storageKey },
+                            enabled = !busy,
+                            modifier = Modifier.align(Alignment.TopEnd).heightIn(min = 48.dp),
+                        ) { Text("更多") }
+                        DropdownMenu(
+                            expanded = expandedHistoryMenu == entry.storageKey,
+                            onDismissRequest = { expandedHistoryMenu = null },
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("删除报告") },
+                                onClick = { expandedHistoryMenu = null; deleteTarget = entry },
+                            )
                         }
                     }
                 }
-                Text("每个排序最多评论页数", style = MaterialTheme.typography.titleSmall)
-                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                    COMMENT_PAGE_BUDGET_OPTIONS.forEachIndexed { index, pageCount ->
-                        SegmentedButton(
-                            selected = maxCommentPagesPerSort == pageCount,
-                            onClick = { onCommentPagesPerSortChanged(pageCount) },
-                            shape = SegmentedButtonDefaults.itemShape(index, COMMENT_PAGE_BUDGET_OPTIONS.size),
-                            enabled = !busy && mode != NativeCollectionMode.FULL,
-                        ) { Text("${pageCount}页") }
-                    }
-                }
-                Text(
-                    if (mode == NativeCollectionMode.FULL) {
-                        "完整采集会忽略页数档设置。"
-                    } else if (maxCommentPagesPerSort == 20) {
-                        if (mode == NativeCollectionMode.TIME) {
-                            "20页/每排序属于部分采样；TIME 单排序约需 1.3 分钟/视频（当前限速等待估算，不含网络 RTT）。"
-                        } else {
-                            "20页/每排序属于部分采样；MAXIMIZED 两排序约需 2.5 分钟/视频（当前限速等待估算，不含网络 RTT）。"
+                if (historySummaries.isNotEmpty()) {
+                    item(key = "report-period-heading") { Text("按期汇总", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold) }
+                    items(historySummaries, key = { "summary-" + it.groupKey }) { summary ->
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 72.dp)
+                                .clickable(enabled = !busy) { onOpenHistorySummary(summary) },
+                        ) {
+                            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(summary.seriesName.ifBlank { summary.groupKey }, fontWeight = FontWeight.SemiBold)
+                                Text("${summary.reportCount} 份报告 · ${summary.totalVideos} 个视频 · ${summary.totalComments} 条评论 · ${summary.totalDanmaku} 条弹幕")
+                                Text("情感：正 ${summary.positive} · 中 ${summary.neutral} · 负 ${summary.negative}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text("点按打开最近报告", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                            }
                         }
-                    } else {
-                        "每个排序最多采样 ${maxCommentPagesPerSort} 页；降低页数会缩短任务，但报告只覆盖采样范围。"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                OutlinedTextField(value = maxVideos, onValueChange = onMaxVideosChanged,
-                    label = { Text("最多视频数（1–200）") }, enabled = !busy, singleLine = true)
-                if (mode == NativeCollectionMode.FULL) {
-                    Text("完整采集每个排序最多保留 20,000 条评论；达到本机存储上限时停止当前视频。",
-                        style = MaterialTheme.typography.bodySmall)
-                }
-                Button(onClick = onCollect, enabled = !busy) { Text("开始采集、分析并保存") }
-            }
-            items(videos, key = { "video-" + it.aid }) { item ->
-                Card(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(12.dp)) {
-                        Text(item.title, fontWeight = FontWeight.SemiBold)
-                        Text("UP：" + item.ownerName + " · 播放 " + item.views + " · 评论 " + item.replies)
-                    }
-                }
-            }
-        }
-        if (history.isNotEmpty()) {
-            item { Divider(); Text("本机报告历史", style = MaterialTheme.typography.titleMedium) }
-            item {
-                OutlinedTextField(
-                    value = historySearch,
-                    onValueChange = onHistorySearchChanged,
-                    label = { Text("按期名、报告 ID 或状态搜索") },
-                    singleLine = true,
-                    enabled = !busy,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-            item {
-                TextButton(onClick = onToggleHistorySort, enabled = !busy) {
-                    Text(if (historySortOrder == ReportHistorySortOrder.NEWEST_FIRST) "时间：最新优先" else "时间：最早优先")
-                }
-            }
-            if (visibleHistory.isEmpty()) {
-                item { Text("没有匹配的报告") }
-            }
-            items(visibleHistory, key = { it.storageKey }) { entry ->
-                Card(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(12.dp)) {
-                        Text(entry.seriesName.ifBlank { entry.reportId }, fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.clickable { onOpenHistory(entry) })
-                        Text("视频 " + entry.summary.videos + " · 评论 " + entry.summary.comments + " · " + entry.collectorStatus,
-                            modifier = Modifier.clickable { onOpenHistory(entry) })
-                        Button(onClick = { onDeleteHistory(entry) }, enabled = !busy) { Text("删除报告") }
-                    }
-                }
-            }
-        }
-        item { IssueComparisonSection(historySummaries) }
-        if (historySummaries.isNotEmpty()) {
-            item { Divider(); Text("按期汇总（最近 20 份报告）", style = MaterialTheme.typography.titleMedium) }
-            items(historySummaries, key = { it.groupKey }) { summary ->
-                Card(Modifier.fillMaxWidth().clickable { onOpenHistorySummary(summary) }) {
-                    Column(Modifier.padding(12.dp)) {
-                        Text(summary.seriesName.ifBlank { summary.groupKey }, fontWeight = FontWeight.SemiBold)
-                        Text("报告 " + summary.reportCount + " · 视频 " + summary.totalVideos +
-                            " · 评论 " + summary.totalComments + " · 弹幕 " + summary.totalDanmaku)
-                        Text("情感 正 " + summary.positive + " · 中 " + summary.neutral + " · 负 " + summary.negative)
-                        val completion = if (summary.completedVideos != null && summary.plannedVideos != null) {
-                            summary.completedVideos.toString() + "/" + summary.plannedVideos
-                        } else "未知"
-                        val label = when (summary.collectorStatus) {
-                            "complete" -> "完成"
-                            "partial" -> "部分"
-                            else -> "未知"
-                        }
-                        Text("状态 " + label + " · 任务 " + completion + " · 最新 " + summary.latestExportedAt)
-                        Text("点击打开最近报告", style = MaterialTheme.typography.labelMedium)
                     }
                 }
             }
         }
     }
+
+    if (seriesPickerOpen) {
+        ModalBottomSheet(onDismissRequest = { seriesPickerOpen = false }) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("选择每周必看期号", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                Text("选择期号后，视频列表会更新。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 480.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    items(series, key = { "picker-" + it.number }) { item ->
+                        TextButton(
+                            onClick = { seriesPickerOpen = false; source = NativeAnalysisSource.WEEKLY; onSelectSeries(item) },
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                        ) {
+                            Text(
+                                "第 ${item.number} 期 · ${item.name.ifBlank { item.subject }}",
+                                modifier = Modifier.fillMaxWidth(),
+                                fontWeight = if (item.number == selectedSeries?.number) FontWeight.Bold else FontWeight.Normal,
+                                maxLines = 2,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if (advancedLoginSettingsOpen) {
         AlertDialog(
             onDismissRequest = { advancedLoginSettingsOpen = false },
-            title = { Text("高级登录设置") },
+            title = { Text("B站账号") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("平时使用网页登录或备用扫码；SESSDATA 仅在已有 Cookie 时手动设置。")
+                    Text(loginStatus, style = MaterialTheme.typography.bodyMedium)
+                    Button(
+                        onClick = { advancedLoginSettingsOpen = false; onStartWebLogin() },
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    ) { Text("网页登录") }
+                    OutlinedButton(
+                        onClick = { advancedLoginSettingsOpen = false; onStartQrLogin() },
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    ) { Text("扫码登录") }
+                    HorizontalDivider()
+                    Text("已有 SESSDATA 时可手动设置；内容会加密保存在本机。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     OutlinedTextField(
                         value = session,
                         onValueChange = onSessionChanged,
-                        label = { Text("B 站 SESSDATA") },
+                        label = { Text("B站 SESSDATA") },
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true,
                         enabled = !busy,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    TextButton(onClick = onCheckLogin, enabled = !busy) { Text("检查登录状态") }
+                    TextButton(onClick = onCheckLogin, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp)) { Text("检查登录状态") }
                 }
             },
             confirmButton = {
-                TextButton(onClick = onSaveSession, enabled = !busy) { Text("加密保存") }
+                TextButton(onClick = onSaveSession, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp)) { Text("加密保存") }
             },
             dismissButton = {
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    TextButton(onClick = onClearSession, enabled = !busy) { Text("清除本机登录") }
-                    TextButton(onClick = { advancedLoginSettingsOpen = false }) { Text("关闭") }
+                    TextButton(onClick = onClearSession, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp)) { Text("退出") }
+                    TextButton(onClick = { advancedLoginSettingsOpen = false }, modifier = Modifier.heightIn(min = 48.dp)) { Text("关闭") }
                 }
+            },
+        )
+    }
+
+    deleteTarget?.let { entry ->
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            title = { Text("删除这份报告？") },
+            text = { Text("“${entry.seriesName.ifBlank { entry.reportId }}”将从本机报告库移除。") },
+            confirmButton = {
+                TextButton(
+                    onClick = { deleteTarget = null; onDeleteHistory(entry) },
+                    enabled = !busy,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) { Text("删除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteTarget = null }, modifier = Modifier.heightIn(min = 48.dp)) { Text("保留") }
             },
         )
     }
