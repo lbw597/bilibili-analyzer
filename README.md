@@ -337,7 +337,11 @@ python mcp_integrator.py --apply bilibili_output/<运行目录>   # 合并结果
 
 ## 发布
 
-源码归档和校验和由仅在版本 tag 触发的 [Release workflow](.github/workflows/release.yml) 生成；发布检查项和说明模板见 [RELEASE.md](RELEASE.md)。版本号以 `vMAJOR.MINOR.PATCH` tag 为准。当前仓库尚未包含 `LICENSE` 或 `NOTICE`，首个开源版本前需要维护者选择适用许可证。
+带版本号的 Git tag 会触发 [Release workflow](.github/workflows/release.yml)，它在发布源码归档的同时生成签名 Android APK/AAB 和 SHA-256 清单。Android tag 必须与 `android/app/build.gradle.kts` 的 `versionName` 一致；签名密钥配置和发布步骤见 [RELEASE.md](RELEASE.md)。
+
+## 许可证
+
+本项目原创源码使用 [Apache License 2.0](LICENSE)。仓库中的 Python、Android SDK 和 Gradle 第三方依赖仍遵循各自许可证；研究数据集与模型权重不随本项目发布或再许可。
 
 ## 开发
 

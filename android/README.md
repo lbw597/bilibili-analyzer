@@ -19,7 +19,7 @@ Optional DeepSeek paid inference, Qwen/BERT/CEmotion/GGUF research pipelines, hu
 
 ## Build and validation
 
-The project pins AGP 8.7.3, Kotlin/Compose/serialization plugin 2.2.10, Gradle 8.9, JDK 17 and Android SDK 35. The Gradle 8.9 wrapper is included. From this directory, set `JAVA_HOME` to JDK 17 and run `.\gradlew.bat --no-daemon :app:testDebugUnitTest :app:assembleDebug` on Windows, or `./gradlew` with the same tasks on other platforms. Android CI uploads a debug APK only after successful tests and assembly.
+The project pins AGP 8.7.3, Kotlin/Compose/serialization plugin 2.2.10, Gradle 8.9, JDK 17 and Android SDK 35. The Gradle 8.9 wrapper is included. From this directory, set `JAVA_HOME` to JDK 17 and run `.\gradlew.bat --no-daemon :app:testDebugUnitTest :app:assembleDebug` on Windows, or `./gradlew` with the same tasks on other platforms. Android CI uploads a debug APK only after successful tests and assembly. A version tag matching Android `versionName` also runs the signed Release build and uploads APK/AAB files to GitHub Releases.
 
 The Windows machine now has Android Studio 2026.2.3, JDK 17 and Android SDK 35. In Android Studio, choose JDK 17 under Settings > Build, Execution, Deployment > Build Tools > Gradle > Gradle JDK. Its bundled JBR 25.0.4.1 fails the current Kotlin tooling with `IllegalArgumentException: 25.0.4.1`; use JDK 17 for Gradle.
 
@@ -28,6 +28,25 @@ Verified Android CI run [51365194693](https://github.com/lbw597/bilibili-analyze
 The final signed APK was installed on the OnePlus device after the latest input-validation fix. Invalid BV input (`BV`) and invalid aid input (`0`) each showed a specific format error in the idle operation status, and a follow-up login check still reported the saved session as valid.
 
 For the native GUI refinement, local Gradle tests passed 21 suites / 147 tests with zero failures, errors or skips. The signed release APK passed `apksigner` v2 verification and reports `debuggable=false`; `jarsigner -verify` accepted the AAB, with the expected warning that this locally signed certificate is self-signed. The same signed APK installed over the existing package in an Android 37 emulator without removing app data. The redesigned analysis workspace, empty report library, v1.1 example report import, 2×2 report metrics, selectable ranking, video insights and restored danmaku peak details were exercised there. Light and dark appearances and 1.35× system font scale were checked; the manual session sheet retained its scan, web, check and save controls. No real account or session was entered in this emulator run, and no physical phone was connected for this pass. The synthetic report and temporary Downloads copy were removed after the check; the emulator font scale is back at 1.0 and night mode is set to light.
+
+The repository publishes original project source under [Apache License 2.0](../LICENSE). Android SDK, Gradle plugins, Compose, OkHttp, ZXing and other runtime dependencies remain under their respective third-party licenses and are not relicensed by this project license.
+
+## GitHub signed Release
+
+Release tags build a signed APK for sideloading and a signed AAB for store distribution. The workflow requires the four Actions Secrets below and verifies both signatures before publishing. The tag must equal `v` + `versionName` from `app/build.gradle.kts`; current Android version is `v0.1.0-alpha01`.
+
+| GitHub Actions Secret | Contents |
+| --- | --- |
+| `ANDROID_RELEASE_KEYSTORE_BASE64` | Base64 bytes of the existing `bilibili-analyzer-release.jks` |
+| `ANDROID_RELEASE_STORE_PASSWORD` | Existing keystore password |
+| `ANDROID_RELEASE_KEY_ALIAS` | Existing `bilibili-analyzer-release` key alias |
+| `ANDROID_RELEASE_KEY_PASSWORD` | Existing private-key password |
+
+The workflow pins the current Android signing certificate SHA-256 fingerprint (`a6f7dea7f8d867b6d57c5e47b6f59103b8f129ab990a1dc7289b85d99e526420`) and stops a Release unless both the APK and AAB use this same key.
+
+From the repository root, run `gh auth status`, then `./android/sync-release-secrets.ps1` in PowerShell. The script reads the ignored `.env.release`, resolves the JKS file and feeds each value to GitHub CLI through standard input. It does not print any secret values. Confirm the four names appear with `gh secret list --repo lbw597/bilibili-analyzer`; GitHub never returns secret values.
+
+The Release runner reconstructs the JKS under its temporary directory, builds and signs APK/AAB, verifies the APK v2 signature and bundle signature, then uploads both and `SHA256SUMS.txt`. GitHub Release also receives the source archive. Keep the existing JKS/key alias for every Android update and back up the key and credentials separately from the checkout. See [RELEASE.md](../RELEASE.md) for release checks and downloads.
 
 ## Local signed Release APK and AAB
 

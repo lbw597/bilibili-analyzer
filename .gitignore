@@ -8,6 +8,12 @@
 *.p12
 keystore.properties
 .env.release
+# Never keep an exported signing key beside the checkout.
+bilibili-analyzer-release.jks
+*.signing-material.*
+*.apk
+*.aab
+*.apks
 
 # 输出目录（分析结果，体积大）
 bilibili_output/

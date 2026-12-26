@@ -29,23 +29,127 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
-      - name: Require a repository license before publishing
+      - name: Require project license
         run: python -c "from pathlib import Path; p = Path('LICENSE'); assert p.is_file() and p.stat().st_size > 0"
-      - name: Install dependencies
+      - name: Install project and test dependencies
         run: python -m pip install -r requirements-dev.txt
       - name: Compile sources
         run: python -m compileall -q .
       - name: Run tests
         run: python -m pytest -q
 
+  android:
+    name: Test, sign and package Android release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Set up Android SDK 35
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+      - name: Install Android SDK 35 components
+        run: |
+          set +o pipefail
+          yes | sdkmanager --licenses
+          sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
+      - name: Check Android version matches release tag
+        env:
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          app_version="$(sed -nE 's/^[[:space:]]*versionName = "([^"]+)".*/\1/p' android/app/build.gradle.kts)"
+          if [[ -z "${app_version}" || "v${app_version}" != "${TAG}" ]]; then
+            echo "Android versionName must match ${TAG}." >&2
+            exit 1
+          fi
+      - name: Restore Android signing keystore
+        env:
+          ANDROID_RELEASE_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${ANDROID_RELEASE_KEYSTORE_BASE64:-}" ]]; then
+            echo "Required GitHub Actions secret ANDROID_RELEASE_KEYSTORE_BASE64 is missing." >&2
+            exit 1
+          fi
+          key_file="${RUNNER_TEMP}/bilibili-analyzer-release.jks"
+          printf '%s' "${ANDROID_RELEASE_KEYSTORE_BASE64}" | base64 --decode > "${key_file}"
+          chmod 600 "${key_file}"
+          test -s "${key_file}"
+      - name: Test and build signed Android APK and AAB
+        working-directory: android
+        env:
+          ANDROID_RELEASE_STORE_FILE: ${{ runner.temp }}/bilibili-analyzer-release.jks
+          ANDROID_RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_STORE_PASSWORD }}
+          ANDROID_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+          ANDROID_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
+        run: ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleRelease :app:bundleRelease
+      - name: Verify release signatures and package identity
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
+          apksigner="${sdk_root}/build-tools/35.0.0/apksigner"
+          aapt="${sdk_root}/build-tools/35.0.0/aapt"
+          apk=android/app/build/outputs/apk/release/app-release.apk
+          aab=android/app/build/outputs/bundle/release/app-release.aab
+          test -s "${apk}"
+          test -s "${aab}"
+          signature="$("${apksigner}" verify --verbose --print-certs "${apk}")"
+          printf '%s\n' "${signature}"
+          signer_digest="$(printf '%s\n' "${signature}" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
+          expected_signer_digest='a6f7dea7f8d867b6d57c5e47b6f59103b8f129ab990a1dc7289b85d99e526420'
+          if [[ "${signer_digest}" != "${expected_signer_digest}" ]]; then
+            echo "Release APK was signed by a different certificate than the established update key." >&2
+            exit 1
+          fi
+          jarsigner -verify "${aab}"
+          bundle_digest="$(keytool -printcert -jarfile "${aab}" | sed -n 's/^[[:space:]]*SHA256: *//p' | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          if [[ "${bundle_digest}" != "${expected_signer_digest}" ]]; then
+            echo "Release APK and AAB do not use the same established signing key." >&2
+            exit 1
+          fi
+          badging="$("${aapt}" dump badging "${apk}")"
+          grep -F "package: name='com.lbw597.bilibilianalyzer'" <<< "${badging}"
+          grep -F "versionName='${TAG#v}'" <<< "${badging}"
+          if grep -Eq 'application-debuggable' <<< "${badging}"; then
+            echo "Release APK must not be debuggable." >&2
+            exit 1
+          fi
+          mkdir -p dist
+          cp "${apk}" "dist/bilibili-analyzer-${TAG}-android.apk"
+          cp "${aab}" "dist/bilibili-analyzer-${TAG}-android.aab"
+      - name: Upload signed Android release packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release-packages
+          path: |
+            dist/bilibili-analyzer-*-android.apk
+            dist/bilibili-analyzer-*-android.aab
+          if-no-files-found: error
+          retention-days: 1
+
   release:
-    name: Package and publish release
-    needs: test
+    name: Publish source and Android Release assets
+    needs: [test, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Check out source
+      - name: Check out tagged source
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -65,7 +169,12 @@ jobs:
             exit 1
           fi
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
-      - name: Build source archive and checksum
+      - name: Download signed Android packages
+        uses: actions/download-artifact@v4
+        with:
+          name: android-release-packages
+          path: dist
+      - name: Build source archive and checksums
         id: package
         shell: bash
         env:
@@ -79,26 +188,27 @@ jobs:
             --worktree-attributes \
             --prefix="bilibili-analyzer-${TAG}/" \
             "${GITHUB_SHA}" > "dist/${archive}"
-
-          forbidden='(^|/)(research_private|bilibili_output|output)(/|$)|(^|/)(\.sessdata|\.deepseek_key|\.env[^/]*)$|\.(gguf|safetensors|pt|pth|bin|ckpt|onnx|pem|key|log|sqlite|sqlite3|db)$'
+          forbidden='(^|/)(research_private|bilibili_output|output)(/|$)|(^|/)(\.sessdata|\.deepseek_key|\.env[^/]*)$|\.(jks|keystore|p12|apk|aab|apks|gguf|safetensors|pt|pth|bin|ckpt|onnx|pem|key|log|sqlite|sqlite3|db)$'
           if forbidden_entries="$(tar -tzf "dist/${archive}" | grep -Ei "${forbidden}")"; then
-            echo "Private data, output, credentials, or model paths found in source archive:" >&2
+            echo "Private data, credentials, signing material, or binary artifacts were found in the source archive:" >&2
             printf '%s\n' "${forbidden_entries}" >&2
             exit 1
           fi
           test "$(tar -tzf "dist/${archive}" | wc -l)" -gt 1
-
-          (cd dist && sha256sum "${archive}" > "${archive}.sha256")
-          {
-            echo "archive=${archive}"
-            echo "checksum=${archive}.sha256"
-          } >> "${GITHUB_OUTPUT}"
+          tar -tzf "dist/${archive}" | grep -Eq "^[^/]*/LICENSE$"
+          test -s dist/bilibili-analyzer-*-android.apk
+          test -s dist/bilibili-analyzer-*-android.aab
+          (
+            cd dist
+            sha256sum "${archive}" bilibili-analyzer-*-android.apk bilibili-analyzer-*-android.aab > SHA256SUMS.txt
+            sha256sum --check SHA256SUMS.txt
+          )
+          echo "archive=${archive}" >> "${GITHUB_OUTPUT}"
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}
           ARCHIVE: ${{ steps.package.outputs.archive }}
-          CHECKSUM: ${{ steps.package.outputs.checksum }}
         run: |
           set -euo pipefail
           prerelease=()
@@ -107,8 +217,10 @@ jobs:
           fi
           gh release create "${TAG}" \
             "dist/${ARCHIVE}" \
-            "dist/${CHECKSUM}" \
+            dist/bilibili-analyzer-*-android.apk \
+            dist/bilibili-analyzer-*-android.aab \
+            dist/SHA256SUMS.txt \
             --verify-tag \
             --title "${TAG}" \
             --generate-notes \
-            "${prerelease[@]}"
+            ${prerelease[@]}
