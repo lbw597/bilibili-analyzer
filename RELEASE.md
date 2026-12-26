@@ -79,10 +79,10 @@ Windows PowerShell 可对下载的 APK、AAB 和源码归档分别运行 `Get-Fi
 
 - [填写实际通过的测试，不将未运行项目写为通过]
 
-下载归档和同名 `.sha256` 文件后运行：
+下载源码归档和 `SHA256SUMS.txt` 后，在同一目录运行：
 
 ```bash
-sha256sum -c bilibili-analyzer-vX.Y.Z.tar.gz.sha256
+sha256sum -c SHA256SUMS.txt
 ```
 
 发布资产不含研究私有数据、运行输出、凭证或模型权重。
