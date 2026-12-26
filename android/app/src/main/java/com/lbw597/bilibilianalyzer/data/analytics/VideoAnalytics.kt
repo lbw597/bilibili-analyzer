@@ -56,7 +56,9 @@ object VideoAnalyzer {
         danmaku: List<AnalysisDanmaku>,
         durationSeconds: Long?,
         ownerMid: Long = 0,
+        onProgress: (completedSteps: Int, totalSteps: Int) -> Unit = { _, _ -> },
     ): VideoAnalysis {
+        onProgress(0, 4)
         val labels = comments.map { SentimentClassifier.classify(it.content) }
         val counts = labels.groupingBy { it }.eachCount()
         val classified = comments.size.toLong()
@@ -81,6 +83,7 @@ object VideoAnalyzer {
             .take(3)
             .map { CommentQuote(it.content.trim().take(140), it.likes.coerceAtLeast(0), it.replyCount.coerceAtLeast(0)) }
             .toList()
+        onProgress(1, 4)
 
         val modeNames = mapOf(1 to "滚动", 4 to "底部", 5 to "顶部", 6 to "逆向", 7 to "高级")
         val modes = danmaku.groupingBy { modeNames[it.mode] ?: "未知(" + it.mode + ")" }.eachCount()
@@ -93,6 +96,7 @@ object VideoAnalyzer {
             .map { it.key to it.value.toLong() }
             .sortedWith(compareByDescending<Pair<String, Long>> { it.second }.thenBy { it.first })
             .take(10)
+        onProgress(2, 4)
 
         val maxProgress = danmaku.maxOfOrNull { it.progressMillis.coerceAtLeast(0) } ?: 0
         val bucketCount = if (danmaku.isEmpty()) 0 else minOf(HEATMAP_MAX_BUCKETS, (maxProgress / 10_000 + 1).toInt())
@@ -114,6 +118,10 @@ object VideoAnalyzer {
         val density = if (durationSeconds != null && durationSeconds > 0 && danmaku.isNotEmpty())
             roundOneDecimal(danmaku.size * 60.0 / durationSeconds)
         else 0.0
+        val peaks = detectPeaks(danmaku)
+        onProgress(3, 4)
+        val insights = VideoInsightsAnalyzer.analyze(comments, danmaku)
+        onProgress(4, 4)
 
         return VideoAnalysis(
             comments = comments.size.toLong(),
@@ -130,9 +138,9 @@ object VideoAnalyzer {
             poolCounts = pools,
             topColors = colors,
             heatmap10Seconds = heat,
-            peaks = detectPeaks(danmaku),
+            peaks = peaks,
             sentimentCurve60Seconds = sentimentCurve,
-            insights = VideoInsightsAnalyzer.analyze(comments, danmaku),
+            insights = insights,
         )
     }
 

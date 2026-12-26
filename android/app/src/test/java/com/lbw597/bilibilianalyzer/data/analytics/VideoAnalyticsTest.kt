@@ -1,9 +1,25 @@
 package com.lbw597.bilibilianalyzer.data.analytics
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class VideoAnalyticsTest {
+    @Test
+    fun analyzerReportsCompletedAnalysisPassesInOrder() {
+        val progress = mutableListOf<Pair<Int, Int>>()
+
+        VideoAnalyzer.analyze(
+            comments = emptyList(),
+            danmaku = emptyList(),
+            durationSeconds = 120,
+            onProgress = { completed, total -> progress += completed to total },
+        )
+
+        assertEquals(listOf(0, 1, 2, 3, 4), progress.map { it.first })
+        assertTrue(progress.all { it.second == 4 })
+    }
+
     @Test
     fun dictionaryMatchesDesktopRegressionCases() {
         val cases = mapOf(

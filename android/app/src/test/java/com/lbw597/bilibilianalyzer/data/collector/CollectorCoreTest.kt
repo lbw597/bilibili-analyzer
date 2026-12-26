@@ -14,6 +14,42 @@ import java.util.UUID
 
 class CollectorCoreTest {
     @Test
+    fun commentProgressReportsActualPagesAndASeparateSortBudget() = runBlocking {
+        val progress = mutableListOf<CommentProgress>()
+        val source = QueuePageSource(listOf(
+            Triple(2, null, CommentPage(replies = listOf(comment(1)), reportedTotal = 20,
+                cursor = CommentCursor(next = 0, isEnd = true, isBegin = true, allCount = 20))),
+            Triple(3, null, CommentPage(replies = listOf(comment(2)), reportedTotal = 20,
+                cursor = CommentCursor(next = 0, isEnd = true, isBegin = true, allCount = 20))),
+        ))
+
+        CommentPager(source).collectMaximized(42, maxPagesPerMode = 3, onProgress = progress::add)
+
+        assertTrue(progress.any { it.sortMode == 2 && it.pagesFetched == 1 && it.expectedTotalPages == 6 })
+        assertTrue(progress.any { it.sortMode == 3 && it.pagesFetched == 1 && it.pagesCompletedBeforeMode == 1 })
+        assertEquals(2, progress.last().pagesFetched)
+        assertEquals(6, progress.last().expectedTotalPages)
+    }
+
+    @Test
+    fun fullCollectionEstimatesRemainingPagesOnlyAfterApiReportsTotal() = runBlocking {
+        val progress = mutableListOf<CommentProgress>()
+        val source = QueuePageSource(listOf(
+            Triple(2, null, CommentPage(replies = listOf(comment(1)), reportedTotal = 41,
+                cursor = CommentCursor(next = 7, isEnd = false, isBegin = true, allCount = 41))),
+            Triple(2, 7L, CommentPage(replies = listOf(comment(2)), reportedTotal = 41,
+                cursor = CommentCursor(next = 0, isEnd = true, isBegin = false, allCount = 41))),
+        ))
+
+        CommentPager(source).collectFull(42, onProgress = progress::add)
+
+        assertEquals(null, progress.first().expectedTotalPages)
+        assertTrue(progress.any { it.pagesFetched == 1 && it.expectedTotalPages == 3 })
+        assertEquals(2, progress.last().pagesFetched)
+        assertEquals(3, progress.last().expectedTotalPages)
+    }
+
+    @Test
     fun fullCollectionUsesPythonCommentFieldsAndRequiresExplicitEndMarker() = runBlocking {
         val synthetic = comment(
             rpid = 1001,

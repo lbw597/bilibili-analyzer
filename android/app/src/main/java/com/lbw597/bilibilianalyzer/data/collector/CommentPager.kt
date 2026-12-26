@@ -15,9 +15,10 @@ class CommentPager(
         maxPages: Int = DEFAULT_MAX_PAGES,
         commentType: Int = VIDEO_COMMENT_TYPE,
         onProgress: ((CommentProgress) -> Unit)? = null,
+        onSuspendProgress: (suspend (CommentProgress) -> Unit)? = null,
     ): CommentCollectionResult {
         require(maxPages > 0)
-        val mode = fetchMode(oid, commentType, SORT_TIME, maxPages, onProgress)
+        val mode = fetchMode(oid, commentType, SORT_TIME, maxPages, onProgress, onSuspendProgress, expectedTotalPages = maxPages)
         if (mode.unavailable) return unavailableResult(CommentCollectionStrategy.TIME, mode.stats)
         return CommentCollectionResult(
             comments = mode.comments,
@@ -36,13 +37,23 @@ class CommentPager(
         maxPagesPerMode: Int = DEFAULT_MAX_PAGES_PER_MODE,
         commentType: Int = VIDEO_COMMENT_TYPE,
         onProgress: ((CommentProgress) -> Unit)? = null,
+        onSuspendProgress: (suspend (CommentProgress) -> Unit)? = null,
     ): CommentCollectionResult {
         require(maxPagesPerMode > 0)
-        onProgress?.invoke(CommentProgress(0, 0, SORT_TIME))
-        val timeMode = fetchMode(oid, commentType, SORT_TIME, maxPagesPerMode, onProgress)
+        val expectedTotalPages = maxPagesPerMode * 2
+        val initialProgress = CommentProgress(0, 0, SORT_TIME, expectedTotalPages = expectedTotalPages)
+        onProgress?.invoke(initialProgress)
+        onSuspendProgress?.invoke(initialProgress)
+        val timeMode = fetchMode(oid, commentType, SORT_TIME, maxPagesPerMode, onProgress, onSuspendProgress, expectedTotalPages = expectedTotalPages)
         if (timeMode.unavailable) return unavailableResult(CommentCollectionStrategy.MAXIMIZED, timeMode.stats)
-        onProgress?.invoke(CommentProgress(0, 0, SORT_POPULAR))
-        val popularMode = fetchMode(oid, commentType, SORT_POPULAR, maxPagesPerMode, onProgress)
+        val nextModeProgress = CommentProgress(timeMode.stats.commentsCollected, timeMode.reportedTotal ?: 0, SORT_POPULAR, timeMode.stats.pagesFetched, expectedTotalPages, timeMode.stats.pagesFetched)
+        onProgress?.invoke(nextModeProgress)
+        onSuspendProgress?.invoke(nextModeProgress)
+        val popularMode = fetchMode(
+            oid, commentType, SORT_POPULAR, maxPagesPerMode, onProgress, onSuspendProgress,
+            pagesCompletedBeforeMode = timeMode.stats.pagesFetched,
+            expectedTotalPages = expectedTotalPages,
+        )
         if (popularMode.unavailable && timeMode.comments.isEmpty()) {
             return unavailableResult(CommentCollectionStrategy.MAXIMIZED, popularMode.stats)
         }
@@ -53,7 +64,9 @@ class CommentPager(
             popularMode.reportedTotal ?: 0,
             merged.size.toLong(),
         )
-        onProgress?.invoke(CommentProgress(merged.size, reportedTotal, SORT_DONE))
+        val finishedProgress = CommentProgress(merged.size, reportedTotal, SORT_DONE, timeMode.stats.pagesFetched + popularMode.stats.pagesFetched, expectedTotalPages, timeMode.stats.pagesFetched + popularMode.stats.pagesFetched)
+        onProgress?.invoke(finishedProgress)
+        onSuspendProgress?.invoke(finishedProgress)
         return CommentCollectionResult(
             comments = merged,
             reportedTotal = reportedTotal,
@@ -71,9 +84,10 @@ class CommentPager(
         commentType: Int = VIDEO_COMMENT_TYPE,
         maxPages: Int = FULL_MAX_PAGES,
         onProgress: ((CommentProgress) -> Unit)? = null,
+        onSuspendProgress: (suspend (CommentProgress) -> Unit)? = null,
     ): CommentCollectionResult {
         require(maxPages > 0)
-        val mode = fetchMode(oid, commentType, SORT_TIME, maxPages, onProgress)
+        val mode = fetchMode(oid, commentType, SORT_TIME, maxPages, onProgress, onSuspendProgress)
         if (mode.unavailable) return unavailableResult(CommentCollectionStrategy.FULL, mode.stats)
         if (!mode.stats.endedByExplicitCursor) {
             throw CommentCollectionIncompleteException(
@@ -102,6 +116,9 @@ class CommentPager(
         sortMode: Int,
         maxPages: Int,
         onProgress: ((CommentProgress) -> Unit)?,
+        onSuspendProgress: (suspend (CommentProgress) -> Unit)?,
+        pagesCompletedBeforeMode: Int = 0,
+        expectedTotalPages: Int? = null,
     ): ModeResult {
         val restored = checkpointWorkId?.let { checkpointStore.load(it, oid, commentType, sortMode) }
         val commentsById = linkedMapOf<Long, CollectedComment>().apply {
@@ -113,6 +130,31 @@ class CommentPager(
         var endedExplicitly = restored?.endedExplicitly ?: false
         var reason: CollectionIncompleteReason? = null
         var unavailable = false
+        suspend fun publishProgress() {
+            val estimatedPages = expectedTotalPages ?: reportedTotal?.let { total ->
+                (total / COMMENTS_PER_PAGE + if (total % COMMENTS_PER_PAGE == 0L) 0L else 1L)
+                    .coerceIn(1L, maxPages.toLong())
+                    .toInt()
+                    .coerceAtLeast(pagesCompletedBeforeMode + pages)
+            }
+            onProgress?.invoke(
+                CommentProgress(
+                    commentsById.size, reportedTotal ?: 0, sortMode,
+                    pagesFetched = pagesCompletedBeforeMode + pages,
+                    expectedTotalPages = estimatedPages,
+                    pagesCompletedBeforeMode = pagesCompletedBeforeMode,
+                ),
+            )
+            onSuspendProgress?.invoke(
+                CommentProgress(
+                    commentsById.size, reportedTotal ?: 0, sortMode,
+                    pagesFetched = pagesCompletedBeforeMode + pages,
+                    expectedTotalPages = estimatedPages,
+                    pagesCompletedBeforeMode = pagesCompletedBeforeMode,
+                ),
+            )
+        }
+        publishProgress()
 
         while (!endedExplicitly && pages < maxPages) {
             if (pages > 0) pageLimiter?.waitBeforeNext()
@@ -175,7 +217,7 @@ class CommentPager(
                     )
                 }
             }
-            onProgress?.invoke(CommentProgress(commentsById.size, reportedTotal ?: 0, sortMode))
+            publishProgress()
 
             if (pageEnded) {
                 endedExplicitly = true
@@ -243,10 +285,18 @@ class CommentPager(
         const val FULL_MAX_PAGES = 100_000
         const val FULL_CHECK_MIN_TOTAL = 100
         const val FULL_MIN_COVERAGE = 0.5
+        const val COMMENTS_PER_PAGE = 20L
     }
 }
 
-data class CommentProgress(val collected: Int, val reportedTotal: Long, val sortMode: Int)
+data class CommentProgress(
+    val collected: Int,
+    val reportedTotal: Long,
+    val sortMode: Int,
+    val pagesFetched: Int = 0,
+    val expectedTotalPages: Int? = null,
+    val pagesCompletedBeforeMode: Int = 0,
+)
 
 /** Same de-dup preference as comments._dedup_comments: larger rcount/reply preview, OR UP reply. */
 fun mergeComments(vararg lists: List<CollectedComment>): List<CollectedComment> {

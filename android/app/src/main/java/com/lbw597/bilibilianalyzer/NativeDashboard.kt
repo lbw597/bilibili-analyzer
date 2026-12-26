@@ -182,6 +182,7 @@ fun NativeDashboard(activity: ComponentActivity) {
     var session by remember { mutableStateOf("") }
     var loginStatus by remember { mutableStateOf("尚未检查登录") }
     var status by remember { mutableStateOf<String?>(null) }
+    var collectionProgress by remember { mutableStateOf<NativeCollectionUiProgress?>(null) }
     var operationBusy by remember { mutableStateOf(false) }
     var restoring by remember { mutableStateOf(true) }
     var series by remember { mutableStateOf<List<WeeklySeries>>(emptyList()) }
@@ -238,8 +239,23 @@ fun NativeDashboard(activity: ComponentActivity) {
                 val completed = info.progress.getInt("completed_videos", 0)
                 val planned = info.progress.getInt("planned_videos", 0)
                 val stage = info.progress.getString("stage_code").orEmpty()
-                if (running) status = if (planned > 0) "后台采集 " + completed + "/" + planned + " · " + stage else "后台任务准备中"
+                if (running) {
+                    status = if (planned > 0) "后台采集 " + completed + "/" + planned + " 个视频" else "后台任务准备中"
+                    val startedAt = info.progress.getLong(NativeCollectionJobs.PROGRESS_STARTED_AT, 0L)
+                    collectionProgress = NativeCollectionUiProgress(
+                        percent = info.progress.getInt(NativeCollectionJobs.PROGRESS_PERCENT, 0).coerceIn(0, 100),
+                        determinate = info.progress.getBoolean(NativeCollectionJobs.PROGRESS_DETERMINATE, false),
+                        completedVideos = completed,
+                        plannedVideos = planned,
+                        currentIndex = info.progress.getInt(NativeCollectionJobs.PROGRESS_CURRENT, 0),
+                        stageCode = stage,
+                        stagePercent = info.progress.getInt(NativeCollectionJobs.PROGRESS_STAGE_PERCENT, -1),
+                        startedAtEpochMillis = startedAt,
+                        updatedAtEpochMillis = System.currentTimeMillis(),
+                    )
+                }
                 if (info.state.isFinished) {
+                    collectionProgress = null
                     val storageKey = info.outputData.getString(NativeCollectionJobs.OUTPUT_REPORT_STORAGE_KEY)
                     scope.launch {
                         if (storageKey != null) {
@@ -421,6 +437,7 @@ fun NativeDashboard(activity: ComponentActivity) {
         else -> NativeHome(
             busy = busy,
             status = status,
+            collectionProgress = collectionProgress,
             session = session,
             loginStatus = loginStatus,
             series = series,
@@ -744,6 +761,7 @@ internal enum class NativeAnalysisSource { WEEKLY, VIDEO }
 private fun NativeHome(
     busy: Boolean,
     status: String?,
+    collectionProgress: NativeCollectionUiProgress?,
     session: String,
     loginStatus: String,
     series: List<WeeklySeries>,
@@ -798,6 +816,7 @@ private fun NativeHome(
         onSourceChanged = { source = it },
         busy = busy,
         status = status,
+        collectionProgress = collectionProgress,
         session = session,
         onManageAccount = { advancedLoginSettingsOpen = true },
         series = series,

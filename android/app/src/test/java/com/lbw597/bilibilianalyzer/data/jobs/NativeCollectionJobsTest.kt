@@ -545,8 +545,48 @@ class NativeCollectionJobsTest {
         NativeCollectionRunner(FakeBackend()) { "progress-key" }
             .run(NativeCollectionRequest(389, 1, NativeCommentStrategy.TIME)) { progress += it }
         assertTrue(progress.isNotEmpty())
-        assertTrue(progress.all { it.stageCode in setOf("video", "comments") })
+        assertTrue(progress.any { it.stageCode == "listing" })
+        assertTrue(progress.any { it.stageCode == "video_saved" })
+        assertTrue(progress.any { it.stageCode == "saving_report" })
+        assertEquals(100, progress.last().percent())
         assertTrue(progress.all { it.completedVideos in 0..it.plannedVideos })
+    }
+
+    @Test
+    fun weightedProgressFollowsPageSegmentAndAnalysisWorkAndReservesSaveCompletion() {
+        val details = NativeCollectionProgress(0, 1, 1, "details")
+        val comments = NativeCollectionProgress(0, 1, 1, "comments:10/20")
+        val danmaku = NativeCollectionProgress(0, 1, 1, "danmaku:3/4")
+        val danmakuDone = NativeCollectionProgress(0, 1, 1, "danmaku_done")
+        val analysis = NativeCollectionProgress(0, 1, 1, "analysis:2/4")
+        val videoSaved = NativeCollectionProgress(1, 1, 1, "video_saved")
+        val complete = NativeCollectionProgress(1, 1, 1, "complete")
+
+        assertEquals(0, details.percent())
+        assertTrue(details.percent() < comments.percent())
+        assertTrue(comments.percent() < danmaku.percent())
+        assertTrue(danmaku.percent() < danmakuDone.percent())
+        assertTrue(danmaku.percent() < analysis.percent())
+        assertEquals(99, videoSaved.percent())
+        assertEquals(100, complete.percent())
+        assertFalse(NativeCollectionProgress(0, 1, 1, "comments:1/0").isDeterminate())
+    }
+
+    @Test
+    fun workProgressWritesStageTransitionsMilestonesAndCompletionWithinBoundedCadence() {
+        val initial = NativeCollectionProgress(0, 1, 1, "comments:1/40")
+        val nextPage = NativeCollectionProgress(0, 1, 1, "comments:2/40")
+        val milestone = NativeCollectionProgress(0, 1, 1, "comments:5/40")
+        val nextStage = NativeCollectionProgress(0, 1, 1, "danmaku:1/20")
+        val stageCompleted = NativeCollectionProgress(0, 1, 1, "danmaku_done")
+        val complete = NativeCollectionProgress(1, 1, 1, "complete")
+
+        assertTrue(shouldPublishNativeCollectionProgress(null, initial, 10_000, 0))
+        assertFalse(shouldPublishNativeCollectionProgress(initial, nextPage, 11_000, 10_000))
+        assertTrue(shouldPublishNativeCollectionProgress(initial, milestone, 12_000, 10_000))
+        assertTrue(shouldPublishNativeCollectionProgress(initial, nextStage, 10_100, 10_000))
+        assertTrue(shouldPublishNativeCollectionProgress(nextStage, stageCompleted, 10_100, 10_000))
+        assertTrue(shouldPublishNativeCollectionProgress(initial, complete, 10_100, 10_000))
     }
 
     private class FakeBackend(

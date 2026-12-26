@@ -71,7 +71,21 @@ import com.lbw597.bilibilianalyzer.data.remote.WeeklyVideo
 import com.lbw597.bilibilianalyzer.data.store.ReportHistorySortOrder
 import com.lbw597.bilibilianalyzer.data.store.StoredMobileReport
 import java.text.NumberFormat
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+
+internal data class NativeCollectionUiProgress(
+    val percent: Int,
+    val determinate: Boolean,
+    val completedVideos: Int,
+    val plannedVideos: Int,
+    val currentIndex: Int,
+    val stageCode: String,
+    val stagePercent: Int,
+    val startedAtEpochMillis: Long,
+    val updatedAtEpochMillis: Long,
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -82,6 +96,7 @@ internal fun NativeHomeContent(
     onSourceChanged: (NativeAnalysisSource) -> Unit,
     busy: Boolean,
     status: String?,
+    collectionProgress: NativeCollectionUiProgress?,
     session: String,
     onManageAccount: () -> Unit,
     series: List<WeeklySeries>,
@@ -166,13 +181,13 @@ internal fun NativeHomeContent(
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 18.dp, top = inset.calculateTopPadding() + 10.dp, end = 18.dp, bottom = inset.calculateBottomPadding() + 14.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             if (destination == NativeHomeDestination.ANALYSIS) {
                 item(key = "analysis-hero") { AnalysisHero() }
-                if (busy || !status.isNullOrBlank()) item(key = "analysis-status") { AnalysisStatusPanel(busy, status, activeWorkId != null, onCancelCollection) }
+                if (busy || !status.isNullOrBlank()) item(key = "analysis-status") { AnalysisStatusPanel(busy, status, activeWorkId != null, onCancelCollection, collectionProgress) }
                 item(key = "analysis-target") { AnalysisTargetPanel(source, onSourceChanged, busy, series, selectedSeries, videos, aidOrBvid, onAidOrBvidChanged, onFetchSeries, onChooseSeries, onLoadVideo) }
                 item(key = "analysis-settings") { CollectionSettingsPanel(mode, onModeChanged, pageBudget, onPageBudgetChanged, maxVideos, onMaxVideosChanged, busy) }
                 item(key = "analysis-footnote") { Text("采样范围会写入报告；评论样本数不代表 B 站接口总数。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
             } else {
                 item(key = "report-intro") { ReportLibraryIntro(history.size) }
-                if (busy || !status.isNullOrBlank()) item(key = "report-operation-status") { AnalysisStatusPanel(busy, status, activeWorkId != null, onCancelCollection) }
+                if (busy || !status.isNullOrBlank()) item(key = "report-operation-status") { AnalysisStatusPanel(busy, status, activeWorkId != null, onCancelCollection, collectionProgress) }
                 if (historySummaries.isNotEmpty()) item(key = "report-trends") { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { SectionHeading("跨期趋势", historySummaries.size.toString() + " 组"); IssueComparisonSection(historySummaries) } }
                 item(key = "report-tools") {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -219,7 +234,14 @@ private fun AnalysisHero() {
 }
 
 @Composable
-private fun AnalysisStatusPanel(busy: Boolean, status: String?, hasWork: Boolean, onCancel: () -> Unit) {
+private fun AnalysisStatusPanel(
+    busy: Boolean,
+    status: String?,
+    hasWork: Boolean,
+    onCancel: () -> Unit,
+    progress: NativeCollectionUiProgress?,
+) {
+    val etaAt = progress?.let { estimatedCompletionAt(it, it.updatedAtEpochMillis) }
     Surface(modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color = if (busy) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface, shape = RoundedCornerShape(17.dp), border = if (busy) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -229,8 +251,87 @@ private fun AnalysisStatusPanel(busy: Boolean, status: String?, hasWork: Boolean
                 }
                 if (hasWork && busy) TextButton(onCancel, modifier = Modifier.heightIn(min = 48.dp)) { Text("取消") }
             }
-            if (hasWork && busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (busy && progress != null) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text(collectionStageLabel(progress), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (progress.stagePercent >= 0) Text("阶段 " + progress.stagePercent + "%", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (progress.determinate) {
+                    LinearProgressIndicator(
+                        progress = { progress.percent / 100f },
+                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = "任务估算进度 " + progress.percent + "%" },
+                    )
+                    Text("总进度（估算）" + progress.percent + "% · 视频 " + progress.completedVideos + "/" + progress.plannedVideos, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                } else {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                    Text("已完成视频 " + progress.completedVideos + "/" + progress.plannedVideos + " · 正在确定总工作量", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                }
+                val etaText = if (etaAt != null) {
+                    val remaining = (etaAt - progress.updatedAtEpochMillis).coerceAtLeast(0)
+                    "预计完成 " + SimpleDateFormat("HH:mm", Locale.CHINA).format(Date(etaAt)) + " · 约剩 " + formatRemainingTime(remaining)
+                } else if (progress.stageCode.startsWith("comments:") && progress.stagePercent < 0) {
+                    "评论总页数尚未返回，正在采集用时样本"
+                } else {
+                    "正在采集用时样本，稍后显示预计完成时间"
+                }
+                Text(etaText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else if (hasWork && busy) {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+                Text("正在准备采集进度…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
+    }
+}
+
+internal fun collectionStageLabel(progress: NativeCollectionUiProgress): String {
+    val parts = progress.stageCode.split(':')
+    return when (parts.firstOrNull()) {
+        "starting", "listing" -> "正在获取任务规模"
+        "video" -> "准备第 " + progress.currentIndex + " 个视频"
+        "checkpoint" -> "恢复已完成视频"
+        "details" -> "读取视频信息"
+        "comments" -> if (parts.size > 1) {
+            val units = parts[1].split('/')
+            if (units.size == 2 && units[1] != "0") "采集评论 · " + units[0] + "/" + units[1] + " 页"
+            else "采集评论 · 已请求 " + (units.firstOrNull() ?: "0") + " 页"
+        } else "采集评论"
+        "comments_done" -> "评论采集完成"
+        "danmaku" -> if (parts.size > 1) {
+            val units = parts[1].split('/')
+            val completed = (units.firstOrNull()?.toIntOrNull()?.minus(1) ?: 0).coerceAtLeast(0)
+            "采集弹幕分段 · " + completed + "/" + (units.getOrNull(1) ?: "?")
+        } else "采集弹幕分段"
+        "danmaku_done" -> "弹幕分段采集完成"
+        "analysis" -> if (parts.size > 1) {
+            val units = parts[1].split('/')
+            "分析评论与弹幕 · " + (units.firstOrNull() ?: "0") + "/" + (units.getOrNull(1) ?: "?") + " 步"
+        } else "分析评论与弹幕"
+        "video_saved" -> "当前视频已采集并保存"
+        "saving_report" -> "整理并保存报告"
+        "complete" -> "采集与分析完成"
+        else -> "正在处理视频"
+    }
+}
+
+internal fun estimatedCompletionAt(progress: NativeCollectionUiProgress, observedAtEpochMillis: Long): Long? {
+    if (!progress.determinate || progress.percent < 2 || progress.startedAtEpochMillis <= 0L) return null
+    val elapsed = observedAtEpochMillis - progress.startedAtEpochMillis
+    if (elapsed < 5_000L) return null
+    val remainingDuration = elapsed.toDouble() * (100 - progress.percent) / progress.percent
+    val projectedDuration = elapsed + remainingDuration
+    if (projectedDuration > 7 * 24 * 60 * 60 * 1000.0) return null
+    return progress.startedAtEpochMillis + projectedDuration.toLong()
+}
+
+internal fun formatRemainingTime(remainingMillis: Long): String {
+    if (remainingMillis < 60_000L) return "不到 1 分钟"
+    val roundedMinutes = (remainingMillis + 59_999L) / 60_000L
+    val hours = roundedMinutes / 60L
+    val minutes = roundedMinutes % 60L
+    return when {
+        hours <= 0 -> minutes.toString() + " 分钟"
+        minutes == 0L -> hours.toString() + " 小时"
+        else -> hours.toString() + " 小时 " + minutes + " 分钟"
     }
 }
 

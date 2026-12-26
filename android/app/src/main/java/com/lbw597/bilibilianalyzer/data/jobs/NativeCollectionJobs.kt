@@ -50,6 +50,8 @@ import com.lbw597.bilibilianalyzer.data.remote.WeeklyVideo
 import com.lbw597.bilibilianalyzer.data.security.SessionCredentialStore
 import com.lbw597.bilibilianalyzer.data.store.MobileReportStore
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -113,8 +115,69 @@ data class NativeCollectionProgress(
     val currentIndex: Int,
     val stageCode: String,
 ) {
-    fun percent(): Int = if (plannedVideos <= 0) 0 else
-        ((completedVideos.toDouble() / plannedVideos) * 100.0).toInt().coerceIn(0, 100)
+    fun stagePercent(): Int? {
+        if (stageCode == "video_saved" || stageCode == "saving_report" || stageCode == "complete") return 100
+        val (done, total) = stageUnits() ?: return if (stageCode == "details" || stageCode == "comments" || stageCode == "video") 0 else null
+        if (total == null || total <= 0) return null
+        return (done.toDouble() / total * 100.0).toInt().coerceIn(0, 100)
+    }
+
+    fun isDeterminate(): Boolean = plannedVideos > 0 && stageCode !in setOf("starting", "listing") &&
+        !(stageCode.startsWith("comments:") && stageUnits()?.second == null)
+
+    fun percent(): Int {
+        if (stageCode == "complete") return 100
+        if (plannedVideos <= 0) return 0
+        val completed = completedVideos.coerceIn(0, plannedVideos).toDouble()
+        val activeFraction = stageFraction() ?: 0.0
+        // Reserve the final percentage point for the report store commit. A completed
+        // collection can therefore still show "saving" instead of a premature 100%.
+        return (((completed + activeFraction) / plannedVideos) * 99.0).toInt().coerceIn(0, 99)
+    }
+
+    private fun stageFraction(): Double? {
+        val units = stageUnits()
+        val local = units?.let { (done, total) -> if (total != null && total > 0) (done.toDouble() / total).coerceIn(0.0, 1.0) else null }
+        return when {
+            stageCode == "details" -> 0.0
+            stageCode == "comments" -> 0.05
+            stageCode.startsWith("comments:") -> local?.let { 0.05 + 0.50 * it } ?: 0.05
+            stageCode == "comments_done" -> 0.55
+            stageCode.startsWith("danmaku:") -> local?.let { 0.55 + 0.20 * it } ?: 0.55
+            stageCode == "danmaku_done" -> 0.75
+            stageCode.startsWith("analysis:") -> local?.let { 0.75 + 0.20 * it } ?: 0.75
+            stageCode == "video_saved" || stageCode == "saving_report" -> 0.0
+            stageCode == "complete" -> 1.0
+            else -> 0.0
+        }
+    }
+
+    private fun stageUnits(): Pair<Int, Int?>? {
+        val match = Regex("^(?:comments|danmaku|analysis):(?:(\\d+)/(\\d+))$").matchEntire(stageCode) ?: return null
+        val completed = match.groupValues[1].toIntOrNull() ?: return null
+        val total = match.groupValues[2].toIntOrNull()?.takeIf { it > 0 }
+        val normalizedCompleted = if (stageCode.startsWith("danmaku:")) (completed - 1).coerceAtLeast(0) else completed
+        return normalizedCompleted to total
+    }
+}
+
+/** Keeps WorkManager writes bounded during very long FULL runs while publishing useful milestones. */
+internal fun shouldPublishNativeCollectionProgress(
+    previous: NativeCollectionProgress?,
+    next: NativeCollectionProgress,
+    nowEpochMillis: Long,
+    lastPublishedEpochMillis: Long,
+): Boolean {
+    if (previous == null || next.stageCode in setOf("comments_done", "danmaku_done", "video_saved", "saving_report", "complete")) return true
+    if (previous.stageCode.substringBefore(':') != next.stageCode.substringBefore(':')) return true
+    val elapsed = nowEpochMillis - lastPublishedEpochMillis
+    if (elapsed >= 5_000L) return true
+    val oldStagePercent = previous.stagePercent()
+    val newStagePercent = next.stagePercent()
+    if (oldStagePercent != null && newStagePercent != null &&
+        newStagePercent / 10 != oldStagePercent / 10 && elapsed >= 1_000L
+    ) return true
+    return next.percent() > previous.percent() && elapsed >= 2_000L
 }
 
 data class NativeCollectionResult(
@@ -279,6 +342,7 @@ class NativeCollectionRunner(
         var failure: NativeCollectionFailure? = null
         var cancellation: CancellationException? = null
         try {
+            onProgress(NativeCollectionProgress(0, request.maxVideos, 0, "listing"))
             if (request.directAid != null) {
                 videos = listOf(backend.videoByAid(request.directAid))
             } else {
@@ -329,9 +393,11 @@ class NativeCollectionRunner(
                         partial
                     }
                     resumedReport = checkpointReport
-                    if (workId != null && fingerprint != null) {
-                        checkpointStore.save(workId, NativeCollectionCheckpoint(fingerprint!!, completedAids.toSet(), checkpointReport))
+                    val currentFingerprint = requireNotNull(fingerprint)
+                    if (workId != null) {
+                        checkpointStore.save(workId, NativeCollectionCheckpoint(currentFingerprint, completedAids.toSet(), checkpointReport))
                     }
+                    onProgress(NativeCollectionProgress(completedCount, videos.size, currentIndex, "video_saved"))
                 } catch (cancelled: CancellationException) {
                     cancellation = cancelled
                     failure = NativeCollectionFailure.CANCELLED
@@ -373,11 +439,16 @@ class NativeCollectionRunner(
         } else {
             assembledReport
         }
-        val storageKey = if (!shouldPersistReport(failure, completedCount, videos.size)) {
+        val willPersist = shouldPersistReport(failure, completedCount, videos.size)
+        if (willPersist) onProgress(NativeCollectionProgress(completedCount, videos.size, currentIndex, "saving_report"))
+        val storageKey = if (!willPersist) {
             null
         } else try { sink.save(report) } catch (_: Exception) {
             failure = NativeCollectionFailure.STORAGE
             null
+        }
+        if (willPersist && failure == null && completedCount == videos.size) {
+            onProgress(NativeCollectionProgress(completedCount, videos.size, currentIndex, "complete"))
         }
         if (failure == null && completedCount == videos.size) {
             workId?.let { id -> runCatching { checkpointStore.clear(id) } }
@@ -501,23 +572,37 @@ class BilibiliNativeCollectionBackend(
             workId = segmentWorkId,
         )
         val pageBudget = commentPageBudgetForStrategy(strategy, maxCommentPagesPerSort)
-        val collection = when (strategy) {
-            NativeCommentStrategy.TIME -> pager.collectTimeOnly(video.aid, maxPages = requireNotNull(pageBudget))
-            NativeCommentStrategy.MAXIMIZED -> pager.collectMaximized(video.aid, maxPagesPerMode = requireNotNull(pageBudget))
-            NativeCommentStrategy.FULL -> pager.collectFull(video.aid)
+        val collectionProgress: suspend (com.lbw597.bilibilianalyzer.data.collector.CommentProgress) -> Unit = { pageProgress ->
+            onStage("comments:" + pageProgress.pagesFetched + "/" + (pageProgress.expectedTotalPages ?: 0))
         }
+        val collection = when (strategy) {
+            NativeCommentStrategy.TIME -> pager.collectTimeOnly(video.aid, maxPages = requireNotNull(pageBudget), onSuspendProgress = collectionProgress)
+            NativeCommentStrategy.MAXIMIZED -> pager.collectMaximized(video.aid, maxPagesPerMode = requireNotNull(pageBudget), onSuspendProgress = collectionProgress)
+            NativeCommentStrategy.FULL -> pager.collectFull(video.aid, onSuspendProgress = collectionProgress)
+        }
+        onStage("comments_done")
         val rawDanmaku = collectDanmaku(video, details, onStage)
+        onStage("danmaku_done")
         val comments = collection.comments.map { item ->
             AnalysisComment(item.rpid, item.mid, item.content, item.like, item.rcount, item.upReplied,
                 item.replies.map { it.mid }.filter { it > 0 }.toSet(), item.ctime.takeIf { it > 0 })
         }
         val danmaku = rawDanmaku.map { AnalysisDanmaku(it.progress, it.mode.toInt(), it.color.toInt(), it.pool.toInt(), it.content) }
         val duration = details.durationSeconds.takeIf { it > 0 } ?: video.durationSeconds
-        val analysis = CollectedVideoAnalysis(
-            video.copy(durationSeconds = duration),
-            VideoAnalyzer.analyze(comments, danmaku, duration, details.ownerMid),
-            collection,
-        )
+        val analysis = kotlinx.coroutines.coroutineScope {
+            val analysisUpdates = kotlinx.coroutines.channels.Channel<Pair<Int, Int>>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+            val reporter = launch {
+                for ((done, total) in analysisUpdates) onStage("analysis:" + done + "/" + total)
+            }
+            val analyzed = withContext(kotlinx.coroutines.Dispatchers.Default) {
+                VideoAnalyzer.analyze(comments, danmaku, duration, details.ownerMid) { done, total ->
+                    analysisUpdates.trySend(done to total)
+                }
+            }
+            analysisUpdates.close()
+            reporter.join()
+            CollectedVideoAnalysis(video.copy(durationSeconds = duration), analyzed, collection)
+        }
         // Keep comment cursors until the Worker has persisted the final report. Clearing here
         // loses the completed comment pages if the process dies before the Runner saves a video.
         return analysis
@@ -577,6 +662,9 @@ object NativeCollectionJobs {
     internal const val PROGRESS_CURRENT = "current_index"
     internal const val PROGRESS_STAGE = "stage_code"
     internal const val PROGRESS_PERCENT = "progress_percent"
+    internal const val PROGRESS_STAGE_PERCENT = "stage_percent"
+    internal const val PROGRESS_DETERMINATE = "progress_determinate"
+    internal const val PROGRESS_STARTED_AT = "progress_started_at_epoch_ms"
     internal const val MAX_WORKER_ATTEMPTS = 3
     private const val NO_SERIES = Long.MIN_VALUE
 
@@ -737,8 +825,20 @@ class NativeCollectionWorker(context: Context, private val workerParameters: and
                 completedReportSuccessData(completedCollection.report, completedCollection.metadata.storageKey),
             )
         }
+        val progressStartedAtEpochMillis = System.currentTimeMillis()
         try {
-            setForeground(foregroundInfo(NativeCollectionProgress(0, request.maxVideos, 0, "starting")))
+            val initialProgress = NativeCollectionProgress(0, request.maxVideos, 0, "starting")
+            setProgress(workDataOf(
+                NativeCollectionJobs.PROGRESS_COMPLETED to 0,
+                NativeCollectionJobs.PROGRESS_PLANNED to request.maxVideos,
+                NativeCollectionJobs.PROGRESS_CURRENT to 0,
+                NativeCollectionJobs.PROGRESS_STAGE to "starting",
+                NativeCollectionJobs.PROGRESS_PERCENT to initialProgress.percent(),
+                NativeCollectionJobs.PROGRESS_STAGE_PERCENT to 0,
+                NativeCollectionJobs.PROGRESS_DETERMINATE to false,
+                NativeCollectionJobs.PROGRESS_STARTED_AT to progressStartedAtEpochMillis,
+            ))
+            setForeground(foregroundInfo(initialProgress))
         } catch (cancelled: CancellationException) {
             clearExplicitCancellationCheckpoints(segmentCheckpointStore, checkpointStore, workerParameters.id, commentCheckpointStore)
             throw cancelled
@@ -770,17 +870,31 @@ class NativeCollectionWorker(context: Context, private val workerParameters: and
                 !shouldRetryNativeCollection(failure, runAttemptCount)
             },
         )
+        var lastPublishedProgress: NativeCollectionProgress? = null
+        var lastPublishedProgressAt = 0L
         val result = try {
             runner.run(request) { progress ->
-                if (!isStopped) {
+                val currentTime = System.currentTimeMillis()
+                if (!isStopped && shouldPublishNativeCollectionProgress(
+                        lastPublishedProgress,
+                        progress,
+                        currentTime,
+                        lastPublishedProgressAt,
+                    )
+                ) {
                     setProgress(workDataOf(
                         NativeCollectionJobs.PROGRESS_COMPLETED to progress.completedVideos,
                         NativeCollectionJobs.PROGRESS_PLANNED to progress.plannedVideos,
                         NativeCollectionJobs.PROGRESS_CURRENT to progress.currentIndex,
                         NativeCollectionJobs.PROGRESS_STAGE to progress.stageCode.take(48),
                         NativeCollectionJobs.PROGRESS_PERCENT to progress.percent(),
+                        NativeCollectionJobs.PROGRESS_STAGE_PERCENT to (progress.stagePercent() ?: -1),
+                        NativeCollectionJobs.PROGRESS_DETERMINATE to progress.isDeterminate(),
+                        NativeCollectionJobs.PROGRESS_STARTED_AT to progressStartedAtEpochMillis,
                     ))
                     setForeground(foregroundInfo(progress))
+                    lastPublishedProgress = progress
+                    lastPublishedProgressAt = currentTime
                 }
             }
         } catch (cancelled: CancellationException) {
@@ -829,14 +943,25 @@ class NativeCollectionWorker(context: Context, private val workerParameters: and
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && manager.getNotificationChannel(CHANNEL_ID) == null) {
             manager.createNotificationChannel(NotificationChannel(CHANNEL_ID, "视频采集", NotificationManager.IMPORTANCE_LOW))
         }
-        val text = if (progress.plannedVideos > 0) "已完成 " + progress.completedVideos + "/" + progress.plannedVideos + " 个视频" else "正在准备采集"
+        val stage = when {
+            progress.stageCode == "starting" || progress.stageCode == "listing" -> "正在获取任务规模"
+            progress.stageCode == "details" -> "读取视频信息"
+            progress.stageCode.startsWith("comments:") -> "采集评论页 " + progress.stageCode.substringAfter(':')
+            progress.stageCode.startsWith("danmaku:") -> "采集弹幕分段 " + progress.stageCode.substringAfter(':')
+            progress.stageCode.startsWith("analysis:") -> "分析评论与弹幕 " + progress.stageCode.substringAfter(':')
+            progress.stageCode == "saving_report" -> "整理并保存报告"
+            progress.stageCode == "complete" -> "采集与分析完成"
+            else -> "处理视频"
+        }
+        val videoCount = if (progress.plannedVideos > 0) "视频 " + progress.completedVideos + "/" + progress.plannedVideos + " · " else ""
+        val text = videoCount + stage + if (progress.isDeterminate()) " · " + progress.percent() + "%" else ""
         val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_notify_sync)
             .setContentTitle("B站分析采集")
             .setContentText(text)
             .setOnlyAlertOnce(true)
             .setOngoing(true)
-            .setProgress(progress.plannedVideos.coerceAtLeast(0), progress.completedVideos.coerceAtLeast(0), progress.plannedVideos <= 0)
+            .setProgress(100, progress.percent(), !progress.isDeterminate())
             .build()
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ForegroundInfo(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
