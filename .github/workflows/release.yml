@@ -188,14 +188,15 @@ jobs:
             --worktree-attributes \
             --prefix="bilibili-analyzer-${TAG}/" \
             "${GITHUB_SHA}" > "dist/${archive}"
+          tar -tzf "dist/${archive}" > dist/source-archive-files.txt
           forbidden='(^|/)(research_private|bilibili_output|output)(/|$)|(^|/)(\.sessdata|\.deepseek_key|\.env[^/]*)$|\.(jks|keystore|p12|apk|aab|apks|gguf|safetensors|pt|pth|bin|ckpt|onnx|pem|key|log|sqlite|sqlite3|db)$'
-          if forbidden_entries="$(tar -tzf "dist/${archive}" | grep -Ei "${forbidden}")"; then
+          if forbidden_entries="$(grep -Ei "${forbidden}" dist/source-archive-files.txt || true)" && [[ -n "${forbidden_entries}" ]]; then
             echo "Private data, credentials, signing material, or binary artifacts were found in the source archive:" >&2
             printf '%s\n' "${forbidden_entries}" >&2
             exit 1
           fi
-          test "$(tar -tzf "dist/${archive}" | wc -l)" -gt 1
-          tar -tzf "dist/${archive}" | grep -Eq "^[^/]*/LICENSE$"
+          test "$(wc -l < dist/source-archive-files.txt)" -gt 1
+          grep -Eq "^[^/]*/LICENSE$" dist/source-archive-files.txt
           test -s dist/bilibili-analyzer-*-android.apk
           test -s dist/bilibili-analyzer-*-android.aab
           (
