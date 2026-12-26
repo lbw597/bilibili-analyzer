@@ -33,7 +33,7 @@ The repository publishes original project source under [Apache License 2.0](../L
 
 ## GitHub signed Release
 
-Release tags build a signed APK for sideloading and a signed AAB for store distribution. The workflow requires the four Actions Secrets below and verifies both signatures before publishing. The tag must equal `v` + `versionName` from `app/build.gradle.kts`; current Android version is `v0.1.0-alpha01`.
+Release tags build a signed APK for sideloading and a signed AAB for store distribution. The workflow requires the four Actions Secrets below and verifies both signatures before publishing. The tag must equal `v` + `versionName` from `app/build.gradle.kts`; current Android version is `v0.1.0-alpha02` (version code 2).
 
 | GitHub Actions Secret | Contents |
 | --- | --- |

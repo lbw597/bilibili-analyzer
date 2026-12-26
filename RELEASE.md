@@ -1,6 +1,6 @@
 # 发布说明与检查清单
 
-公开版本使用 `vMAJOR.MINOR.PATCH` Git tag，预发布可用 `vMAJOR.MINOR.PATCH-rc.1`。Android 标签还必须与 `android/app/build.gradle.kts` 的 `versionName` 一致；当前版本对应 `v0.1.0-alpha01`。推送准备好的 tag 后，[Release workflow](.github/workflows/release.yml) 会先验证 Python 3.10/3.14 和 Android 测试，通过后使用 GitHub Actions Secrets 中的固定签名密钥构建并验签 Android APK/AAB，再创建 GitHub Release。包含连字符的标签自动标记为预发布。
+公开版本使用 `vMAJOR.MINOR.PATCH` Git tag，预发布可用 `vMAJOR.MINOR.PATCH-rc.1`。Android 标签还必须与 `android/app/build.gradle.kts` 的 `versionName` 一致；当前 Android 版本是 `v0.1.0-alpha02`（version code 2）。推送准备好的 tag 后，[Release workflow](.github/workflows/release.yml) 会先验证 Python 3.10/3.14 和 Android 测试，通过后使用 GitHub Actions Secrets 中的固定签名密钥构建并验签 Android APK/AAB，再创建 GitHub Release。包含连字符的标签自动标记为预发布。
 
 原创项目源码使用 **Apache License 2.0**，见根目录 `LICENSE`。项目许可证不改变第三方依赖、模型权重和研究数据集各自的授权。
 
@@ -42,8 +42,8 @@ gh secret list --repo lbw597/bilibili-analyzer
 Tag 不会由工作流自动创建；先在准备发布的分支上审查版本和构建，再推送与 Android `versionName` 相符的标签：
 
 ```powershell
-git tag v0.1.0-alpha01
-git push origin v0.1.0-alpha01
+git tag v0.1.0-alpha02
+git push origin v0.1.0-alpha02
 ```
 
 推送后工作流才会生成签名包并将 APK/AAB 上传到 GitHub Release。
